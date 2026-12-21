@@ -1,0 +1,21 @@
+# Python 字节码与虚拟环境
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# 打包与构建产物
+build/
+dist/
+*.spec
+
+# 运行时生成（配置、日志、测试输出）
+macro.ini
+macro.log
+macro.log.1
+*.macro.json
+.screenshots/
+
+# 个人参考笔记与 Win7 运行库安装包（不入库）
+推送方法，仅供参考.txt
+KB2999226/
