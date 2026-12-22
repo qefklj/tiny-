@@ -179,7 +179,7 @@ class EditorTestBase(unittest.TestCase):
         self.assertEqual(
             tuple(str(value) for value in editor.tree.cget("show")), ("headings",)
         )
-        self.assertEqual(str(editor.tree.cget("selectmode")), "browse")
+        self.assertEqual(str(editor.tree.cget("selectmode")), "extended")
         self.assertEqual(
             [
                 editor.tree.heading(column, "text")
@@ -831,6 +831,343 @@ class EditorTestBase(unittest.TestCase):
         self.assertEqual(editor.field_vars["x"].get(), before_x)
         self.assertEqual(editor.field_vars["y"].get(), before_y)
 
+    # ---------- 6b. v0.4 编辑窗口交互升级 ----------
+    def test_single_apply_button_and_no_separate_apply(self):
+        editor = self.open_with_flow(make_flow([{"type": "sleep", "ms": 10}]))
+        self.assertEqual(editor.confirm_button.cget("text"), "应用修改")
+        self.assertEqual(editor.cancel_button.cget("text"), "取消")
+        self.assertFalse(hasattr(editor, "apply_button"))
+        self.assertEqual(editor.select_same_button.cget("text"), "选中相同动作")
+        self.assertEqual(editor.batch_delay_button.cget("text"), "应用到选中")
+
+    def test_add_step_default_delay_50ms(self):
+        editor = self.open_with_flow(make_flow([]))
+        for step_type in ("mouse_move", "click", "drag", "scroll", "key", "text", "sleep"):
+            editor.add_step(step_type)
+            index = editor.selected_index
+            self.assertEqual(
+                editor.steps[index].get("delay_ms"), 50, "%s 新增未默认 50ms" % step_type
+            )
+            self.assertEqual(editor.field_vars["delay_ms"].get(), "50")
+            self.assertEqual(self.row_values(editor, index)[3], "50")
+        baseline = [["#2F6FEB"] * 5 for _ in range(5)]
+        with mock.patch(
+            "ui.pick_region",
+            return_value=({"x": 10, "y": 20, "w": 40, "h": 40}, baseline),
+        ):
+            editor.add_step("wait_region")
+        self.assertEqual(editor.steps[editor.selected_index]["delay_ms"], 50)
+        self.assertEqual(editor.field_vars["delay_ms"].get(), "50")
+
+    def test_modifiers_form_roundtrip(self):
+        flow = make_flow(
+            [
+                {"type": "click", "x": 1, "y": 2},
+                {
+                    "type": "drag",
+                    "x": 0,
+                    "y": 0,
+                    "to_x": 3,
+                    "to_y": 4,
+                    "modifiers": "shift",
+                },
+            ]
+        )
+        editor = self.open_with_flow(flow)
+        editor.select_step(0)
+        self.assertEqual(editor.field_vars["modifiers"].get(), "")
+        editor.field_vars["modifiers"].set("shift+ctrl")
+        self.assertTrue(editor.apply_form())
+        self.assertEqual(editor.steps[0]["modifiers"], "ctrl+shift")
+        self.assertIn("Ctrl+Shift+左键单击 (1, 2)", self.row_summary(editor, 0))
+        editor.select_step(0)
+        editor.field_vars["modifiers"].set("")
+        self.assertTrue(editor.apply_form())
+        self.assertNotIn("modifiers", editor.steps[0])
+
+        editor.select_step(1)
+        self.assertEqual(editor.field_vars["modifiers"].get(), "shift")
+        editor.field_vars["modifiers"].set("ctrl+a")
+        with mock.patch("ui.messagebox.showerror") as showerror:
+            self.assertFalse(editor.apply_form())
+            showerror.assert_called_once()
+            self.assertEqual(showerror.call_args[0][0], "字段错误")
+        self.assertEqual(editor.steps[1]["modifiers"], "shift")
+
+    def test_multi_select_batch_delay(self):
+        flow = make_flow(
+            [
+                {"type": "sleep", "ms": 10},
+                {"type": "click", "x": 1, "y": 2, "delay_ms": 100},
+                {"type": "sleep", "ms": 20},
+                {"type": "text", "text": "a"},
+            ]
+        )
+        editor = self.open_with_flow(flow)
+        self.assertEqual(str(editor.batch_delay_button["state"]), "disabled")
+        editor.tree.selection_set(("0", "2"))
+        editor.tree.focus("2")
+        self.app.root.update()
+        self.assertEqual(editor.selected_indices, [0, 2])
+        self.assertEqual(editor.selected_index, 2)
+        self.assertIn("已选中 2 项", editor.header_var.get())
+        self.assertEqual(str(editor.batch_delay_button["state"]), "normal")
+        self.assertEqual(str(editor.up_button["state"]), "disabled")
+        self.assertEqual(str(editor.down_button["state"]), "disabled")
+        self.assertEqual(str(editor.delete_button["state"]), "normal")
+
+        editor.batch_delay_var.set("250")
+        self.assertTrue(editor.apply_batch_delay())
+        self.assertEqual(editor.steps[0]["delay_ms"], 250)
+        self.assertEqual(editor.steps[2]["delay_ms"], 250)
+        self.assertEqual(editor.steps[1]["delay_ms"], 100)
+        self.assertEqual(editor.selected_indices, [0, 2])
+        self.assertEqual(self.row_values(editor, 0)[3], "250")
+        self.assertIn("已为 2 个动作设置等待时间 250 毫秒", self.app.status_var.get())
+
+        editor.batch_delay_var.set("0")
+        self.assertTrue(editor.apply_batch_delay())
+        self.assertNotIn("delay_ms", editor.steps[0])
+        self.assertNotIn("delay_ms", editor.steps[2])
+
+        for bad in ("", "abc", "-5"):
+            editor.batch_delay_var.set(bad)
+            with mock.patch("ui.messagebox.showerror") as showerror:
+                self.assertFalse(editor.apply_batch_delay())
+                showerror.assert_called_once()
+                self.assertEqual(showerror.call_args[0][0], "字段错误")
+
+    def test_multi_select_delete_duplicate_toggle(self):
+        flow = make_flow(
+            [
+                {"type": "sleep", "ms": 1},
+                {"type": "sleep", "ms": 2},
+                {"type": "sleep", "ms": 3},
+                {"type": "sleep", "ms": 4},
+            ]
+        )
+        editor = self.open_with_flow(flow)
+        editor.tree.selection_set(("0", "2"))
+        editor.tree.focus("2")
+        self.app.root.update()
+        editor.toggle_enabled()
+        self.assertFalse(model.is_enabled(editor.steps[0]))
+        self.assertFalse(model.is_enabled(editor.steps[2]))
+        self.assertTrue(model.is_enabled(editor.steps[1]))
+        self.assertEqual(editor.selected_indices, [0, 2])
+
+        editor.duplicate_selected()
+        self.assertEqual(len(editor.steps), 6)
+        self.assertEqual(editor.selected_indices, [3, 4])
+        self.assertEqual(editor.steps[3], editor.steps[0])
+        self.assertIsNot(editor.steps[3], editor.steps[0])
+        self.assertEqual(editor.steps[4]["ms"], 3)
+
+        editor.delete_selected()
+        self.assertEqual(len(editor.steps), 4)
+        self.assertEqual([step["ms"] for step in editor.steps], [1, 2, 3, 4])
+
+    def test_select_same_steps_ignores_delay_enabled_comment(self):
+        flow = make_flow(
+            [
+                {"type": "click", "x": 10, "y": 20, "delay_ms": 50},
+                {
+                    "type": "click",
+                    "x": 10,
+                    "y": 20,
+                    "delay_ms": 500,
+                    "enabled": False,
+                    "comment": "备注",
+                },
+                {"type": "click", "x": 10, "y": 21},
+                {"type": "click", "x": 10, "y": 20, "modifiers": "ctrl"},
+                {"type": "sleep", "ms": 10},
+            ]
+        )
+        editor = self.open_with_flow(flow)
+        self.assertEqual(str(editor.select_same_button["state"]), "disabled")
+        editor.select_step(0)
+        self.assertEqual(str(editor.select_same_button["state"]), "normal")
+        self.assertEqual(editor.select_same_steps(), 2)
+        self.assertEqual(editor.selected_indices, [0, 1])
+        self.assertEqual(editor.selected_index, 0)
+        self.assertEqual(tuple(editor.tree.selection()), ("0", "1"))
+        self.assertIn("已选中 2 个相同动作", self.app.status_var.get())
+        self.assertIn("已选中 2 项", editor.header_var.get())
+
+        editor.batch_delay_var.set("80")
+        self.assertTrue(editor.apply_batch_delay())
+        self.assertEqual(editor.steps[0]["delay_ms"], 80)
+        self.assertEqual(editor.steps[1]["delay_ms"], 80)
+
+        editor.select_step(3)
+        self.assertEqual(editor.select_same_steps(), 1)
+        self.assertEqual(editor.selected_indices, [3])
+
+    def test_clipboard_shortcuts(self):
+        flow = make_flow(
+            [
+                {"type": "sleep", "ms": 10},
+                {"type": "click", "x": 1, "y": 2, "delay_ms": 50},
+                {"type": "text", "text": "x"},
+            ]
+        )
+        editor = self.open_with_flow(flow)
+        self.assertTrue(editor.tree.bind("<Control-c>"))
+        self.assertTrue(editor.tree.bind("<Control-v>"))
+        self.assertTrue(editor.tree.bind("<Control-d>"))
+        self.assertEqual(editor.bind("<Control-c>"), "")
+
+        editor.select_step(1)
+        self.assertEqual(editor._on_copy_key(), "break")
+        self.assertEqual(len(editor._clipboard_steps), 1)
+        editor.select_step(2)
+        self.assertEqual(editor._on_paste_key(), "break")
+        self.assertEqual(len(editor.steps), 4)
+        self.assertEqual(editor.steps[3], {"type": "click", "x": 1, "y": 2, "delay_ms": 50})
+        self.assertIsNot(editor.steps[3], editor.steps[1])
+        self.assertEqual(editor.selected_index, 3)
+
+        # 剪贴板保留，可重复粘贴到选中项之后
+        editor.select_step(0)
+        editor._on_paste_key()
+        self.assertEqual(len(editor.steps), 5)
+        self.assertEqual(editor.steps[1], {"type": "click", "x": 1, "y": 2, "delay_ms": 50})
+        self.assertEqual(editor.selected_index, 1)
+
+        # Ctrl+D 原地复制
+        editor.select_step(0)
+        self.assertEqual(editor._on_duplicate_key(), "break")
+        self.assertEqual(len(editor.steps), 6)
+        self.assertEqual(editor.selected_index, 1)
+        self.assertEqual(editor.steps[1], editor.steps[0])
+
+        # 多选复制粘贴
+        editor.tree.selection_set(("0", "1"))
+        editor.tree.focus("1")
+        self.app.root.update()
+        editor._on_copy_key()
+        self.assertEqual(len(editor._clipboard_steps), 2)
+        editor._on_paste_key()
+        self.assertEqual(len(editor.steps), 8)
+        self.assertEqual(editor.selected_indices, [2, 3])
+        self.assertEqual(editor.steps[2], editor.steps[0])
+        self.assertEqual(editor.steps[3], editor.steps[1])
+
+        # 空剪贴板粘贴无操作
+        editor._clipboard_steps = []
+        before = len(editor.steps)
+        self.assertFalse(editor.paste_clipboard())
+        self.assertEqual(len(editor.steps), before)
+
+    def test_reorder_steps_pure_function(self):
+        steps = ["A", "B", "C", "D"]
+        self.assertEqual(ui._reorder_steps(steps, [1], 3), ["A", "C", "B", "D"])
+        self.assertEqual(ui._reorder_steps(steps, [1], 0), ["B", "A", "C", "D"])
+        self.assertEqual(ui._reorder_steps(steps, [1], 4), ["A", "C", "D", "B"])
+        self.assertEqual(ui._reorder_steps(steps, [1, 2], 0), ["B", "C", "A", "D"])
+        self.assertEqual(ui._reorder_steps(steps, [1, 2], 4), ["A", "D", "B", "C"])
+        self.assertEqual(ui._reorder_steps(steps, [2], 2), steps)
+        self.assertEqual(ui._reorder_steps(steps, [], 2), steps)
+        self.assertEqual(ui._reorder_steps(steps, [99], 2), steps)
+        self.assertEqual(ui._reorder_steps(steps, [0, 1, 2, 3], 2), steps)
+        self.assertEqual(ui._reorder_steps([], [0], 0), [])
+        self.assertEqual(ui._reorder_steps(["A"], [0], 1), ["A"])
+        self.assertEqual(ui._reorder_steps(steps, [3], -5), ["D", "A", "B", "C"])
+        self.assertEqual(ui._reorder_steps(steps, [0], 99), ["B", "C", "D", "A"])
+
+    def test_drag_reorder_single_row(self):
+        flow = make_flow(
+            [
+                {"type": "sleep", "ms": 1},
+                {"type": "sleep", "ms": 2},
+                {"type": "sleep", "ms": 3},
+                {"type": "sleep", "ms": 4},
+            ]
+        )
+        editor = self.open_with_flow(flow)
+        editor.tree.see("3")
+        self.app.root.update_idletasks()
+        bbox0 = editor.tree.bbox("0")
+        bbox3 = editor.tree.bbox("3")
+        self.assertTrue(bbox0 and bbox3, "列表行未渲染")
+        x = bbox0[0] + 20
+        y0 = bbox0[1] + bbox0[3] // 2
+        y3 = bbox3[1] + bbox3[3] - 1
+
+        class Ev(object):
+            pass
+
+        ev = Ev()
+        ev.x, ev.y = x, y0
+        editor._on_tree_press(ev)
+        ev.y = y3
+        self.assertEqual(editor._on_tree_drag(ev), "break")
+        self.assertTrue(editor._drag_state["dragging"])
+        self.assertEqual(editor._drag_state["insert_at"], 4)
+        self.assertEqual(editor._on_tree_release(ev), "break")
+        self.assertEqual([step["ms"] for step in editor.steps], [2, 3, 4, 1])
+        self.assertEqual(editor.selected_index, 3)
+        self.assertEqual(editor.selected_indices, [3])
+        self.assertEqual(self.row_values(editor, 3)[2], "固定等待 1 毫秒")
+
+    def test_drag_reorder_multi_selection(self):
+        flow = make_flow(
+            [
+                {"type": "sleep", "ms": 1},
+                {"type": "sleep", "ms": 2},
+                {"type": "sleep", "ms": 3},
+                {"type": "sleep", "ms": 4},
+            ]
+        )
+        editor = self.open_with_flow(flow)
+        editor.tree.selection_set(("0", "1"))
+        editor.tree.focus("0")
+        self.app.root.update()
+        bbox0 = editor.tree.bbox("0")
+        bbox3 = editor.tree.bbox("3")
+        self.assertTrue(bbox0 and bbox3, "列表行未渲染")
+        x = bbox0[0] + 20
+        y0 = bbox0[1] + bbox0[3] // 2
+        y3 = bbox3[1] + bbox3[3] - 1
+
+        class Ev(object):
+            pass
+
+        ev = Ev()
+        ev.x, ev.y = x, y0
+        editor._on_tree_press(ev)
+        ev.y = y3
+        editor._on_tree_drag(ev)
+        self.assertEqual(editor._drag_state["moving"], [0, 1])
+        self.assertEqual(editor._drag_state["insert_at"], 4)
+        editor._on_tree_release(ev)
+        self.assertEqual([step["ms"] for step in editor.steps], [3, 4, 1, 2])
+        self.assertEqual(editor.selected_indices, [2, 3])
+        self.assertEqual(editor.selected_index, 2)
+
+    def test_plain_click_on_tree_does_not_reorder(self):
+        flow = make_flow(
+            [
+                {"type": "sleep", "ms": 1},
+                {"type": "sleep", "ms": 2},
+            ]
+        )
+        editor = self.open_with_flow(flow)
+        bbox0 = editor.tree.bbox("0")
+        self.assertTrue(bbox0, "列表行未渲染")
+
+        class Ev(object):
+            pass
+
+        ev = Ev()
+        ev.x = bbox0[0] + 20
+        ev.y = bbox0[1] + bbox0[3] // 2
+        editor._on_tree_press(ev)
+        editor._on_tree_release(ev)
+        self.assertEqual([step["ms"] for step in editor.steps], [1, 2])
+        self.assertIsNone(editor._drag_state)
+
     # ---------- 7. 从选中步骤回放 ----------
     def test_debug_playback_spy(self):
         app = self.app
@@ -898,6 +1235,47 @@ class EditorTestBase(unittest.TestCase):
         self.assertIn("已取消回放", app.status_var.get())
         self.assertEqual(editor.state(), "normal")
         self.assertIs(app.editor, editor)
+
+    def test_debug_playback_esc_stop_restores_windows(self):
+        app = self.app
+        flow = make_flow([{"type": "sleep", "ms": 3000}])
+        editor = self.open_with_flow(flow)
+        editor.select_step(0)
+        editor.start_debug_playback()
+        self.assertTrue(
+            pump(
+                app.root,
+                predicate=lambda: app.playing and app.player_thread is not None,
+                timeout=2.0,
+            )
+        )
+        self.assertTrue(app._main_hidden_for_playback)
+        self.assertEqual(editor.state(), "withdrawn")
+        # 模拟双击 Esc：钩子线程只置位 stop_event 并入队
+        app._on_esc_stop()
+        reached = pump(
+            app.root,
+            timeout=5.0,
+            predicate=lambda: not app.playing and editor.state() == "normal",
+        )
+        self.assertTrue(reached, "双击 Esc 退出后窗口未恢复")
+        self.assertFalse(app._main_hidden_for_playback)
+        self.assertEqual(app.root.state(), "normal")
+        self.assertIs(app.editor, editor)
+        self.assertIn("Esc", app.status_var.get())
+        # 恢复后可再次从选中步骤回放
+        editor.select_step(0)
+        editor.start_debug_playback()
+        self.assertTrue(pump(app.root, predicate=lambda: app.playing, timeout=2.0))
+        app.stop_playback()
+        self.assertTrue(
+            pump(
+                app.root,
+                timeout=5.0,
+                predicate=lambda: not app.playing and editor.state() == "normal",
+            )
+        )
+        self.assertEqual(app.root.state(), "normal")
 
 
 class TestPickRegion(unittest.TestCase):

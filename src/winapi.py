@@ -459,6 +459,48 @@ def format_key_combo(modifier_vks: Sequence[int], vk: int) -> Optional[str]:
     return "+".join(parts)
 
 
+def parse_modifiers(spec: str) -> List[int]:
+    """把 "ctrl+shift" 解析为规范顺序的修饰键 vk 列表；空串返回 []。"""
+
+    def fail():
+        raise ValueError("无法识别的修饰键: %s" % spec)
+
+    if spec is None:
+        return []
+    if not isinstance(spec, str):
+        fail()
+    raw = spec.strip()
+    if not raw:
+        return []
+    parts = [part.strip().lower() for part in raw.split("+")]
+    if any(not part for part in parts):
+        fail()
+    families = set()
+    for part in parts:
+        if part not in MODIFIER_NAME_TO_VK:
+            fail()
+        family = MODIFIER_FAMILY.get(MODIFIER_NAME_TO_VK[part])
+        if not family:
+            fail()
+        families.add(family)
+    return [MODIFIER_NAME_TO_VK[family] for family in _MODIFIER_ORDER if family in families]
+
+
+def format_modifiers(modifier_vks: Sequence[int]) -> str:
+    """把修饰键 vk 列表转成规范顺序、去重的 "ctrl+alt+shift+win" 子集字符串。"""
+    families = set()
+    for modifier_vk in modifier_vks or ():
+        try:
+            vk = int(modifier_vk)
+        except (TypeError, ValueError):
+            raise ValueError("无法识别的修饰键: %s" % (modifier_vk,)) from None
+        family = MODIFIER_FAMILY.get(vk)
+        if family is None:
+            raise ValueError("无法识别的修饰键: %s" % (modifier_vk,))
+        families.add(family)
+    return "+".join(family for family in _MODIFIER_ORDER if family in families)
+
+
 def parse_hotkey(combo: str) -> Tuple[int, int]:
     try:
         modifiers, vk = parse_key_combo(combo)

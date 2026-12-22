@@ -58,7 +58,8 @@ class TestConstantsAndStructs(unittest.TestCase):
             "KEY_NAME_TO_VK", "VK_TO_KEY_NAME", "MODIFIER_FAMILY", "EXTENDED_VKS",
             "set_dpi_aware", "get_screen_size", "get_cursor_pos", "get_pixels",
             "send_inputs", "key_input", "mouse_abs_input", "mouse_wheel_input",
-            "parse_key_combo", "format_key_combo", "send_combo", "send_key_combo",
+            "parse_key_combo", "format_key_combo", "parse_modifiers", "format_modifiers",
+            "send_combo", "send_key_combo",
             "send_text", "parse_hotkey", "get_double_click_time", "HotkeyManager",
             "create_thread_message_queue", "set_windows_hook", "unhook_windows_hook",
             "call_next_hook", "peek_message", "translate_dispatch",
@@ -234,6 +235,40 @@ class TestKeyboardTables(unittest.TestCase):
         self.assertEqual(winapi.format_key_combo([0xA3], 0x45), "ctrl+e")
         self.assertIsNone(winapi.format_key_combo([], 0xFF))
         self.assertIsNone(winapi.format_key_combo([winapi.VK_CONTROL], 0xFF))
+
+    def test_parse_modifiers(self):
+        self.assertEqual(winapi.parse_modifiers(""), [])
+        self.assertEqual(winapi.parse_modifiers("   "), [])
+        self.assertEqual(winapi.parse_modifiers(None), [])
+        self.assertEqual(
+            winapi.parse_modifiers("shift+ctrl+alt+win"),
+            [winapi.VK_CONTROL, winapi.VK_MENU, winapi.VK_SHIFT, winapi.VK_LWIN],
+        )
+        self.assertEqual(
+            winapi.parse_modifiers("CTRL+Control+shift+SHIFT"),
+            [winapi.VK_CONTROL, winapi.VK_SHIFT],
+        )
+        self.assertEqual(winapi.parse_modifiers("windows"), [winapi.VK_LWIN])
+        for bad in ("ctrl+", "+", "+ctrl", "ctrl++shift", "c", "ctrl+c", "unknown", 123):
+            with self.assertRaises(ValueError) as ctx:
+                winapi.parse_modifiers(bad)
+            self.assertIn("无法识别的修饰键", str(ctx.exception))
+
+    def test_format_modifiers(self):
+        self.assertEqual(winapi.format_modifiers([]), "")
+        self.assertEqual(
+            winapi.format_modifiers([winapi.VK_LWIN, winapi.VK_SHIFT, winapi.VK_MENU, winapi.VK_CONTROL]),
+            "ctrl+alt+shift+win",
+        )
+        self.assertEqual(winapi.format_modifiers([0xA3, winapi.VK_RMENU]), "ctrl+alt")
+        self.assertEqual(
+            winapi.format_modifiers([winapi.VK_CONTROL, winapi.VK_LCONTROL, winapi.VK_CONTROL]),
+            "ctrl",
+        )
+        for bad in ([0xFF], [winapi.VK_CONTROL, 0x43], ["x"]):
+            with self.assertRaises(ValueError) as ctx:
+                winapi.format_modifiers(bad)
+            self.assertIn("无法识别的修饰键", str(ctx.exception))
 
     def test_parse_hotkey(self):
         self.assertEqual(

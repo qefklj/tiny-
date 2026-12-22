@@ -34,7 +34,7 @@ WAIT_DEFAULTS = {
     "min_match_ratio": 0.9,
     "stable_hits": 2,
     "poll_ms": 100,
-    "timeout_ms": 30000,
+    "timeout_ms": 1800000,
     "on_timeout": "fail",
 }
 DEFAULT_HOTKEYS = {
@@ -170,6 +170,18 @@ def validate_step(step: Any, index: int = 0) -> List[str]:
     def add(message: str) -> None:
         errors.append(prefix + message)
 
+    def add_modifiers_error() -> None:
+        if "modifiers" not in step:
+            return
+        modifiers = step["modifiers"]
+        if not isinstance(modifiers, str):
+            add("修饰键必须是文本")
+            return
+        try:
+            winapi.parse_modifiers(modifiers)
+        except ValueError as exc:
+            add("修饰键不合法：%s" % exc)
+
     # 通用字段
     if "comment" in step and not isinstance(step["comment"], str):
         add("备注必须是文本")
@@ -206,6 +218,7 @@ def validate_step(step: Any, index: int = 0) -> List[str]:
         count = step.get("count", 1)
         if not _is_int(count) or count not in (1, 2):
             add("点击方式必须是单击或双击")
+        add_modifiers_error()
 
     elif step_type == "drag":
         for field_name, label in (
@@ -223,6 +236,7 @@ def validate_step(step: Any, index: int = 0) -> List[str]:
         duration = step.get("duration_ms", 300)
         if not _is_number(duration) or duration < 0:
             add("拖拽时长必须是不小于 0 的数字")
+        add_modifiers_error()
 
     elif step_type == "scroll":
         dy = step.get("dy", 1)

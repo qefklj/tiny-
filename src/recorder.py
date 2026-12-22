@@ -202,6 +202,12 @@ class StepBuilder:
             self._modifier_vks = []
 
     # ---------- 鼠标 ----------
+    def _current_modifiers(self) -> str:
+        """当前按住修饰键的规范串（如 "ctrl+shift"）；没有则返回空串。"""
+        if not self._modifier_vks:
+            return ""
+        return winapi.format_modifiers(self._modifier_vks)
+
     def _handle_mouse_down(self, event: Dict[str, Any]) -> None:
         self._pending_press = {
             "button": event.get("button", "left"),
@@ -209,6 +215,7 @@ class StepBuilder:
             "y": int(event.get("y", 0)),
             "time": float(event.get("time", 0.0)),
             "moved": False,
+            "modifiers": self._current_modifiers(),
         }
 
     def _handle_mouse_move(self, event: Dict[str, Any]) -> None:
@@ -242,6 +249,7 @@ class StepBuilder:
         self._pending_press = None
         press_x, press_y = int(press["x"]), int(press["y"])
         press_time = float(press["time"])
+        press_modifiers = press.get("modifiers", "")
         up_x = int(event.get("x", press_x))
         up_y = int(event.get("y", press_y))
         up_time = float(event.get("time", press_time))
@@ -258,6 +266,8 @@ class StepBuilder:
             }
             if button != "left":
                 step["button"] = button
+            if press_modifiers:
+                step["modifiers"] = press_modifiers
             self._apply_delay(step, press_time)
             self.steps.append(step)
             self.last_step_time = up_time
@@ -267,7 +277,9 @@ class StepBuilder:
             return
 
         last_click = self._last_click
-        if last_click is not None and self._is_double_click(last_click, button, press_x, press_y, press_time):
+        if last_click is not None and self._is_double_click(
+            last_click, button, press_x, press_y, press_time, press_modifiers
+        ):
             last_click["step"]["count"] = 2
             last_click["count"] = 2
             last_click["time"] = press_time
@@ -278,6 +290,8 @@ class StepBuilder:
         step = {"type": "click", "x": press_x, "y": press_y}
         if button != "left":
             step["button"] = button
+        if press_modifiers:
+            step["modifiers"] = press_modifiers
         self._apply_delay(step, press_time)
         self.steps.append(step)
         self.last_step_time = up_time
@@ -287,14 +301,24 @@ class StepBuilder:
             "y": press_y,
             "time": press_time,
             "count": 1,
+            "modifiers": press_modifiers,
             "step": step,
         }
         self._last_move_point = (up_x, up_y)
 
     def _is_double_click(
-        self, last_click: Dict[str, Any], button: str, press_x: int, press_y: int, press_time: float
+        self,
+        last_click: Dict[str, Any],
+        button: str,
+        press_x: int,
+        press_y: int,
+        press_time: float,
+        modifiers: str = "",
     ) -> bool:
         if last_click["button"] != button or last_click["count"] != 1:
+            return False
+        if last_click.get("modifiers", "") != modifiers:
+            # 修饰键不同（如先普通单击再 Ctrl+单击）不能合并成双击
             return False
         double_click_seconds = winapi.get_double_click_time() / 1000.0
         if press_time - last_click["time"] > double_click_seconds:

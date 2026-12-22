@@ -168,6 +168,30 @@ class TestFormatNumber(unittest.TestCase):
         self.assertEqual(display.format_number(False), "False")
 
 
+class TestModifiersAndClock(unittest.TestCase):
+    def test_modifiers_display(self):
+        self.assertEqual(display.modifiers_display("ctrl"), "Ctrl")
+        self.assertEqual(display.modifiers_display("ctrl+shift"), "Ctrl+Shift")
+        self.assertEqual(display.modifiers_display("SHIFT+CTRL+alt"), "Shift+Ctrl+Alt")
+        self.assertEqual(display.modifiers_display("control+windows"), "Ctrl+Win")
+        self.assertEqual(display.modifiers_display(""), "")
+        self.assertEqual(display.modifiers_display("   "), "")
+        self.assertEqual(display.modifiers_display(None), "")
+        self.assertEqual(display.modifiers_display(123), "")
+
+    def test_format_clock(self):
+        self.assertEqual(display.format_clock(0), "00:00")
+        self.assertEqual(display.format_clock(5), "00:05")
+        self.assertEqual(display.format_clock(59), "00:59")
+        self.assertEqual(display.format_clock(60), "01:00")
+        self.assertEqual(display.format_clock(125.9), "02:05")
+        self.assertEqual(display.format_clock(3599), "59:59")
+        self.assertEqual(display.format_clock(3600), "1:00:00")
+        self.assertEqual(display.format_clock(3723), "1:02:03")
+        self.assertEqual(display.format_clock(-5), "00:00")
+        self.assertEqual(display.format_clock("abc"), "00:00")
+
+
 class TestFormatStepLine(unittest.TestCase):
     def test_prefix_enabled_and_disabled(self):
         line = display.format_step_line(0, {"type": "mouse_move", "x": 10, "y": 20})
@@ -204,6 +228,32 @@ class TestFormatStepLine(unittest.TestCase):
             ),
             "001 [启用] 中键双击（当前位置）",
         )
+        self.assertEqual(
+            display.format_step_line(
+                0, {"type": "click", "x": 10, "y": 20, "modifiers": "ctrl"}
+            ),
+            "001 [启用] Ctrl+左键单击 (10, 20)",
+        )
+        self.assertEqual(
+            display.format_step_line(
+                0,
+                {
+                    "type": "click",
+                    "x": 10,
+                    "y": 20,
+                    "button": "right",
+                    "count": 2,
+                    "modifiers": "ctrl+shift",
+                },
+            ),
+            "001 [启用] Ctrl+Shift+右键双击 (10, 20)",
+        )
+        self.assertEqual(
+            display.format_step_line(
+                0, {"type": "click", "modifiers": "ctrl"}
+            ),
+            "001 [启用] Ctrl+左键单击（当前位置）",
+        )
 
     def test_drag(self):
         self.assertEqual(
@@ -225,6 +275,20 @@ class TestFormatStepLine(unittest.TestCase):
                 },
             ),
             "001 [启用] 拖拽 右键 (1, 2) → (30, 40)",
+        )
+        self.assertEqual(
+            display.format_step_line(
+                0,
+                {
+                    "type": "drag",
+                    "x": 1,
+                    "y": 2,
+                    "to_x": 30,
+                    "to_y": 40,
+                    "modifiers": "ctrl",
+                },
+            ),
+            "001 [启用] Ctrl+拖拽 左键 (1, 2) → (30, 40)",
         )
 
     def test_scroll(self):
