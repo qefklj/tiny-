@@ -155,16 +155,112 @@ def _reorder_steps(steps, moving_indices, insert_at):
     return remaining[:new_target] + moving_steps + remaining[new_target:]
 
 
+def _signature_normalize(value):
+    """签名比较用的数值归一化：100 与 100.0 视为相同。"""
+    if isinstance(value, bool) or value is None or isinstance(value, str):
+        return value
+    if isinstance(value, (int, float)):
+        number = float(value)
+        return int(number) if number.is_integer() else number
+    if isinstance(value, dict):
+        return {str(key): _signature_normalize(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_signature_normalize(item) for item in value]
+    return value
+
+
+def _canonical_modifiers(value):
+    if not isinstance(value, str):
+        return ""
+    try:
+        return winapi.format_modifiers(winapi.parse_modifiers(value))
+    except ValueError:
+        return value.strip().lower()
+
+
+def _canonical_keys(value):
+    if not isinstance(value, str):
+        return value
+    try:
+        modifiers, vk = winapi.parse_key_combo(value)
+    except ValueError:
+        return value.strip().lower()
+    return winapi.format_key_combo(modifiers, vk) or value.strip().lower()
+
+
 def _action_signature(step):
-    """动作内容签名：忽略等待时间（delay_ms）、启用状态与备注，用于“选中相同动作”。"""
+    """动作内容签名：忽略等待时间（delay_ms）、启用状态与备注，用于“选中相同动作”。
+
+    按步骤类型补齐默认值后再比较：录制生成的步骤常省略默认字段（如 click 的
+    button/count、key 的 action），而编辑表单“应用修改”会把默认值显式写回；
+    不归一化会导致改过等待时间或重新应用后的同动作无法被匹配。
+    """
     if not isinstance(step, dict):
         return None
-    payload = {
-        key: value
-        for key, value in step.items()
-        if key not in ("delay_ms", "enabled", "comment")
-    }
-    return json.dumps(payload, sort_keys=True, ensure_ascii=False)
+    step_type = step.get("type")
+    if step_type == "mouse_move":
+        payload = {
+            "type": "mouse_move",
+            "x": step.get("x", 0),
+            "y": step.get("y", 0),
+        }
+    elif step_type == "click":
+        payload = {
+            "type": "click",
+            "button": step.get("button", "left"),
+            "count": step.get("count", 1),
+            "has_xy": "x" in step and "y" in step,
+            "modifiers": _canonical_modifiers(step.get("modifiers", "")),
+        }
+        if "x" in step and "y" in step:
+            payload["x"] = step.get("x")
+            payload["y"] = step.get("y")
+    elif step_type == "drag":
+        payload = {
+            "type": "drag",
+            "x": step.get("x", 0),
+            "y": step.get("y", 0),
+            "to_x": step.get("to_x", 0),
+            "to_y": step.get("to_y", 0),
+            "button": step.get("button", "left"),
+            "duration_ms": step.get("duration_ms", 300),
+            "modifiers": _canonical_modifiers(step.get("modifiers", "")),
+        }
+    elif step_type == "scroll":
+        payload = {"type": "scroll", "dy": step.get("dy", 1)}
+    elif step_type == "key":
+        payload = {
+            "type": "key",
+            "keys": _canonical_keys(step.get("keys", "enter")),
+            "action": step.get("action", "press"),
+        }
+    elif step_type == "text":
+        payload = {"type": "text", "text": step.get("text", "文本")}
+    elif step_type == "sleep":
+        payload = {"type": "sleep", "ms": step.get("ms", 100)}
+    elif step_type == "wait_region":
+        params = model.wait_params(step)
+        payload = {
+            "type": "wait_region",
+            "region": step.get("region"),
+            "mode": params["mode"],
+            "baseline": step.get("baseline"),
+            "tolerance": params["tolerance"],
+            "min_match_ratio": params["min_match_ratio"],
+            "stable_hits": params["stable_hits"],
+            "poll_ms": params["poll_ms"],
+            "timeout_ms": params["timeout_ms"],
+            "on_timeout": params["on_timeout"],
+        }
+    else:
+        payload = {
+            key: value
+            for key, value in step.items()
+            if key not in ("delay_ms", "enabled", "comment")
+        }
+    return json.dumps(
+        _signature_normalize(payload), sort_keys=True, ensure_ascii=False
+    )
 
 
 class MacroApp:
