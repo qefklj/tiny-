@@ -218,6 +218,41 @@ def format_number(value: Any) -> str:
     return str(value)
 
 
+_MODIFIER_ALIASES = {"control": "ctrl", "windows": "win"}
+
+
+def modifiers_display(spec: Any) -> str:
+    """修饰键规范串（如 "ctrl+shift"）转显示串（"Ctrl+Shift"）；空或非法返回空串。"""
+    if not isinstance(spec, str):
+        return ""
+    raw = spec.strip()
+    if not raw:
+        return ""
+    tokens = []
+    for part in raw.split("+"):
+        lower = part.strip().lower()
+        if not lower:
+            continue
+        lower = _MODIFIER_ALIASES.get(lower, lower)
+        tokens.append(_MODIFIER_LABELS.get(lower, part.strip()))
+    return "+".join(tokens)
+
+
+def format_clock(seconds: Any) -> str:
+    """耗时秒数转 MM:SS（超过 1 小时为 H:MM:SS），负数与非法值按 0 处理。"""
+    try:
+        total = int(float(seconds))
+    except (TypeError, ValueError):
+        total = 0
+    if total < 0:
+        total = 0
+    hours, remainder = divmod(total, 3600)
+    minutes, secs = divmod(remainder, 60)
+    if hours:
+        return "%d:%02d:%02d" % (hours, minutes, secs)
+    return "%02d:%02d" % (minutes, secs)
+
+
 def _format_scroll(dy: Any) -> str:
     if isinstance(dy, (int, float)) and not isinstance(dy, bool):
         if dy > 0:
@@ -239,6 +274,9 @@ def _format_step_summary(step: Dict[str, Any]) -> str:
         button = button_label(step.get("button", "left"))
         count = click_count_label(step.get("count", 1))
         head = "%s%s" % (button, count)
+        prefix = modifiers_display(step.get("modifiers"))
+        if prefix:
+            head = "%s+%s" % (prefix, head)
         if "x" in step and "y" in step:
             return "%s (%s, %s)" % (
                 head,
@@ -247,13 +285,17 @@ def _format_step_summary(step: Dict[str, Any]) -> str:
             )
         return "%s（当前位置）" % head
     if step_type == "drag":
-        return "拖拽 %s (%s, %s) → (%s, %s)" % (
+        summary = "拖拽 %s (%s, %s) → (%s, %s)" % (
             button_label(step.get("button", "left")),
             format_number(step.get("x", 0)),
             format_number(step.get("y", 0)),
             format_number(step.get("to_x", 0)),
             format_number(step.get("to_y", 0)),
         )
+        prefix = modifiers_display(step.get("modifiers"))
+        if prefix:
+            summary = "%s+%s" % (prefix, summary)
+        return summary
     if step_type == "scroll":
         return _format_scroll(step.get("dy", 1))
     if step_type == "key":

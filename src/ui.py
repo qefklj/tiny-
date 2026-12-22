@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """宏工具界面：主窗口、编辑窗口与区域拾取。"""
 import copy
+import json
 import math
 import os
 import queue
@@ -33,6 +34,9 @@ HK_WAIT_AT_CURSOR = 3
 
 POLL_INTERVAL_MS = 50
 COUNTDOWN_TICK_MS = 100
+TITLE_TICK_MS = 200
+NEW_STEP_DELAY_MS = 50
+TREE_DRAG_THRESHOLD = 5
 
 _INT_RE = re.compile(r"^[+-]?\d+$")
 _NUMBER_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$")
@@ -118,6 +122,51 @@ def _clamped_position(x, y, width, height):
     return x, y
 
 
+def _reorder_steps(steps, moving_indices, insert_at):
+    """把 moving_indices 对应的步骤整体移动到原列表 insert_at 之前（0..len），返回新列表。
+
+    先移除待移动项，再按“原插入点之前被移走的项数”换算移除后的插入位置；
+    移动项之间保持原有相对顺序。
+    """
+    count = len(steps)
+    if count == 0:
+        return list(steps)
+    try:
+        target = int(insert_at)
+    except (TypeError, ValueError):
+        target = count
+    target = max(0, min(target, count))
+    moving = []
+    for value in moving_indices or ():
+        try:
+            index = int(value)
+        except (TypeError, ValueError):
+            continue
+        if 0 <= index < count and index not in moving:
+            moving.append(index)
+    moving.sort()
+    if not moving:
+        return list(steps)
+    moving_set = set(moving)
+    moving_steps = [steps[i] for i in moving]
+    remaining = [step for i, step in enumerate(steps) if i not in moving_set]
+    removed_before = sum(1 for i in moving if i < target)
+    new_target = max(0, min(target - removed_before, len(remaining)))
+    return remaining[:new_target] + moving_steps + remaining[new_target:]
+
+
+def _action_signature(step):
+    """动作内容签名：忽略等待时间（delay_ms）、启用状态与备注，用于“选中相同动作”。"""
+    if not isinstance(step, dict):
+        return None
+    payload = {
+        key: value
+        for key, value in step.items()
+        if key not in ("delay_ms", "enabled", "comment")
+    }
+    return json.dumps(payload, sort_keys=True, ensure_ascii=False)
+
+
 class MacroApp:
     def __init__(self, root=None, config_path=None, log_path=None, start_hotkeys=True):
         self.root = root if root is not None else tk.Tk()
@@ -161,6 +210,13 @@ class MacroApp:
         self._status_wraplength = 0
         self._theme_name = model.ui_theme(self.config)
         self._font_scale = model.ui_font_scale(self.config)
+        # 任务栏按钮标题读秒：录制/倒计时/回放时刷新主窗口标题，空闲恢复 tiny+
+        self._title_job = None
+        self._title_phase = "idle"
+        self._record_started_at = None
+        self._playback_started_at = None
+        self._title_text = appmeta.window_title()
+        self._main_hidden_for_playback = False
 
         self.status_var = tk.StringVar(master=self.root, value="就绪")
         self.state_var = tk.StringVar(master=self.root, value="就绪")
@@ -326,6 +382,97 @@ class MacroApp:
         self._apply_topmost()
         self._set_state("就绪")
         self._set_busy_state()
+
+    # ---------- 窗口标题读秒（任务栏按钮可见） ----------
+    def _set_window_title(self, text):
+        text = str(text)
+        if text == self._title_text:
+            return
+        self._title_text = text
+        try:
+            self.root.title(text)
+        except Exception:
+            pass
+
+    def _stop_title_timer(self):
+        job = self._title_job
+        self._title_job = None
+        if job is not None:
+            try:
+                self.root.after_cancel(job)
+            except Exception:
+                pass
+
+    def _restore_window_title(self):
+        self._stop_title_timer()
+        self._title_phase = "idle"
+        self._set_window_title(appmeta.window_title())
+
+    def _start_title_timer(self, phase):
+        self._stop_title_timer()
+        self._title_phase = phase
+        self._title_tick()
+
+    def _title_tick(self):
+        self._title_job = None
+        phase = self._title_phase
+        if phase == "idle" or self._closed:
+            return
+        try:
+            if phase == "record":
+                started = self._record_started_at
+                elapsed = time.monotonic() - started if started is not None else 0.0
+                self._set_window_title(
+                    "%s · 录制 %s" % (appmeta.window_title(), display.format_clock(elapsed))
+                )
+            elif phase == "countdown":
+                seconds = max(0, int(math.ceil(self._countdown_remaining_ms / 1000.0)))
+                self._set_window_title(
+                    "%s · 即将回放 %d 秒" % (appmeta.window_title(), seconds)
+                )
+            elif phase == "play":
+                started = self._playback_started_at
+                elapsed = time.monotonic() - started if started is not None else 0.0
+                current_loop = max(1, int(self._current_loop))
+                if self._playback_loops == 0:
+                    loop_text = "第 %d 轮" % current_loop
+                else:
+                    loop_text = "%d/%d" % (current_loop, max(1, int(self._playback_loops)))
+                self._set_window_title(
+                    "%s · 回放 %s %s"
+                    % (appmeta.window_title(), loop_text, display.format_clock(elapsed))
+                )
+        except Exception:
+            pass
+        if self._title_phase != "idle" and not self._closed:
+            try:
+                self._title_job = self.root.after(TITLE_TICK_MS, self._title_tick)
+            except Exception:
+                self._title_job = None
+
+    # ---------- 回放窗口隐藏 / 恢复 ----------
+    def _hide_main_for_playback(self):
+        """编辑内回放时最小化主窗口到任务栏：保留任务栏按钮（显示轮数与读秒）且不遮挡点击目标。"""
+        self._main_hidden_for_playback = True
+        try:
+            self.root.iconify()
+        except Exception:
+            pass
+
+    def _restore_main_window(self):
+        """恢复回放时最小化的主窗口；按标志位恢复而不是依赖 state() 判断，避免恢复被跳过。"""
+        if not self._main_hidden_for_playback:
+            return
+        self._main_hidden_for_playback = False
+        for action in (
+            lambda: self.root.deiconify(),
+            lambda: self.root.state("normal"),
+            lambda: self.root.lift(),
+        ):
+            try:
+                action()
+            except Exception:
+                pass
 
     def _on_banner_configure(self, event=None):
         """状态文字随横幅宽度换行，避免固定 wraplength 在大字号下被裁切。"""
@@ -800,6 +947,8 @@ class MacroApp:
         self.recording = True
         self._last_record_count = 0
         self._last_record_error = None
+        self._record_started_at = time.monotonic()
+        self._start_title_timer("record")
         self._show_progress_bar(False)
         self.progress_var.set("已记录 0 步")
         self._set_busy_state()
@@ -829,6 +978,8 @@ class MacroApp:
             # 无论 Recorder.stop 是否异常，都要恢复界面状态
             self.recorder = None
             self.recording = False
+            self._record_started_at = None
+            self._restore_window_title()
             self._set_busy_state()
 
         if stop_error is not None:
@@ -928,10 +1079,7 @@ class MacroApp:
             pass
         self._set_busy_state()
         if hide_main:
-            try:
-                self.root.withdraw()
-            except Exception:
-                pass
+            self._hide_main_for_playback()
 
         countdown_ms = model.playback_countdown_ms(self.config)
         if countdown_ms <= 0:
@@ -940,6 +1088,7 @@ class MacroApp:
 
         self._counting_down = True
         self._countdown_remaining_ms = countdown_ms
+        self._start_title_timer("countdown")
         self._append_log("回放倒计时 %d 毫秒" % countdown_ms)
         seconds_text = display.format_number(countdown_ms / 1000.0)
         if self._esc_available:
@@ -976,6 +1125,8 @@ class MacroApp:
         stop_event = self.stop_event
         log_target = self.log_path or model.log_path()
         total_steps = len(playback_flow.get("steps") or [])
+        self._playback_started_at = time.monotonic()
+        self._start_title_timer("play")
 
         def worker():
             logger = None
@@ -1029,8 +1180,8 @@ class MacroApp:
                         logger.close()
                     except Exception:
                         pass
-                # 兜底停监视器：正常路径由 _on_play_done 负责，这里防止回放线程异常时钩子残留
-                self._esc_watcher_stop()
+                # 只投递结果，不在这里停止 Esc 监视器或写日志：
+                # worker 线程碰主线程状态会与 _on_play_done 形成竞态，导致窗口恢复被跳过
                 if result is None:
                     result = player.PlayResult(
                         status="failed",
@@ -1080,6 +1231,8 @@ class MacroApp:
         self._esc_watcher_stop()
         self.playing = False
         self.stop_event = None
+        self._playback_started_at = None
+        self._restore_window_title()
         self._set_busy_state()
         self._set_state("就绪")
         self.set_status(status_text)
@@ -1087,11 +1240,7 @@ class MacroApp:
         if pending is None:
             return
         if pending["hide_main"]:
-            try:
-                if self.root.state() == "withdrawn":
-                    self.root.deiconify()
-            except Exception:
-                pass
+            self._restore_main_window()
         on_finished = pending["on_finished"]
         if on_finished is not None:
             try:
@@ -1175,7 +1324,12 @@ class MacroApp:
         elif kind == "esc_stop":
             self._handle_esc_stop_event()
         elif kind == "play_done" and len(event) >= 4:
-            self._on_play_done(event[1], event[2], event[3])
+            try:
+                self._on_play_done(event[1], event[2], event[3])
+            finally:
+                # 兜底：_on_play_done 中途异常也不能让主窗口停留在最小化/隐藏状态
+                if event[2]:
+                    self._restore_main_window()
 
     def _route_hotkey(self, hotkey_id):
         # 帮助窗口是模态窗口，打开期间不响应录制/回放热键
@@ -1230,49 +1384,58 @@ class MacroApp:
         self.playing = False
         self.stop_event = None
         self.player_thread = None
-        self._esc_watcher_stop()
+        self._playback_started_at = None
+        # 先恢复标题与窗口，再做状态更新/错误弹窗/回调，避免中途异常导致窗口回不来
+        try:
+            self._restore_window_title()
+        except Exception:
+            pass
         if hide_main:
+            self._restore_main_window()
+        try:
             try:
-                if self.root.state() == "withdrawn":
-                    self.root.deiconify()
+                self._esc_watcher_stop()
             except Exception:
                 pass
-        self._set_busy_state()
-        status = getattr(result, "status", None)
-        executed_loops = int(getattr(result, "executed_loops", 0) or 0)
-        if status == "completed":
-            self.set_status(
-                "回放完成（%d 轮，耗时 %.1f 毫秒）"
-                % (executed_loops, float(getattr(result, "elapsed_ms", 0.0)))
-            )
-            self._set_state("已完成")
-            self.progress_var.set("已完成 %d 轮" % executed_loops)
-        elif status == "aborted":
-            if self._esc_stopped:
-                self.set_status("已紧急停止（连按两次 Esc）")
+            self._set_busy_state()
+            status = getattr(result, "status", None)
+            executed_loops = int(getattr(result, "executed_loops", 0) or 0)
+            if status == "completed":
+                self.set_status(
+                    "回放完成（%d 轮，耗时 %.1f 毫秒）"
+                    % (executed_loops, float(getattr(result, "elapsed_ms", 0.0)))
+                )
+                self._set_state("已完成")
+                self.progress_var.set("已完成 %d 轮" % executed_loops)
+            elif status == "aborted":
+                if self._esc_stopped:
+                    self.set_status("已紧急停止（连按两次 Esc）")
+                else:
+                    self.set_status("已停止")
+                self._set_state("就绪")
+                step_no = self._last_step_index + 1
+                self.progress_var.set(
+                    "已停止于第 %d 步" % step_no if step_no > 0 else "已停止"
+                )
+            elif status == "failed":
+                error_text = getattr(result, "error", None) or "回放失败"
+                self.set_status("回放失败：%s" % error_text)
+                self._set_state("失败")
+                try:
+                    messagebox.showerror("回放失败", error_text)
+                except Exception:
+                    pass
             else:
-                self.set_status("已停止")
-            self._set_state("就绪")
-            step_no = self._last_step_index + 1
-            self.progress_var.set(
-                "已停止于第 %d 步" % step_no if step_no > 0 else "已停止"
-            )
-        elif status == "failed":
-            error_text = getattr(result, "error", None) or "回放失败"
-            self.set_status("回放失败：%s" % error_text)
-            self._set_state("失败")
-            try:
-                messagebox.showerror("回放失败", error_text)
-            except Exception:
-                pass
-        else:
-            self.set_status("回放结束")
-            self._set_state("就绪")
-        if on_finished is not None:
-            try:
-                on_finished(result)
-            except Exception:
-                pass
+                self.set_status("回放结束")
+                self._set_state("就绪")
+        finally:
+            if hide_main:
+                self._restore_main_window()
+            if on_finished is not None:
+                try:
+                    on_finished(result)
+                except Exception:
+                    pass
 
     # ---------- 导入 / 导出 ----------
     def _last_file_dir(self):
@@ -1461,6 +1624,9 @@ class MacroApp:
         if self._closed:
             return
         self._closed = True
+        self._stop_title_timer()
+        self._title_phase = "idle"
+        self._main_hidden_for_playback = False
         self._remember_window_geometry()
         if self._countdown_job is not None:
             try:
@@ -1853,6 +2019,14 @@ class EditorWindow(tk.Toplevel):
         self.on_apply = on_apply
         self.on_close = on_close
         self.selected_index = -1
+        self.selected_indices = []
+        self._clipboard_steps = []
+        self._drag_state = None
+        self._drop_tagged = []
+        self.batch_delay_var = None
+        self.batch_delay_entry = None
+        self.batch_delay_button = None
+        self.select_same_button = None
 
         self.field_vars = {}
         self.enabled_var = None
@@ -1906,7 +2080,7 @@ class EditorWindow(tk.Toplevel):
             list_frame,
             columns=[column[0] for column in EDITOR_COLUMNS],
             show="headings",
-            selectmode="browse",
+            selectmode="extended",
         )
         for column_id, title, width, minwidth, stretch, anchor in EDITOR_COLUMNS:
             self.tree.heading(column_id, text=title)
@@ -1931,6 +2105,12 @@ class EditorWindow(tk.Toplevel):
         y_scrollbar.grid(row=0, column=1, sticky="ns")
         x_scrollbar.grid(row=1, column=0, sticky="ew")
         self.tree.bind("<<TreeviewSelect>>", self._on_tree_select)
+        self.tree.bind("<Control-c>", self._on_copy_key)
+        self.tree.bind("<Control-v>", self._on_paste_key)
+        self.tree.bind("<Control-d>", self._on_duplicate_key)
+        self.tree.bind("<ButtonPress-1>", self._on_tree_press)
+        self.tree.bind("<B1-Motion>", self._on_tree_drag)
+        self.tree.bind("<ButtonRelease-1>", self._on_tree_release)
         self._configure_columns()
         self._configure_row_tags()
 
@@ -1993,14 +2173,39 @@ class EditorWindow(tk.Toplevel):
             style="Quiet.TButton",
             command=lambda: self._safe(self.toggle_enabled),
         )
+        self.select_same_button = ttk.Button(
+            edit_row,
+            text="选中相同动作",
+            width=13,
+            style="Quiet.TButton",
+            command=lambda: self._safe(self.select_same_steps),
+        )
         for button in (
             self.copy_button,
             self.delete_button,
             self.up_button,
             self.down_button,
             self.toggle_button,
+            self.select_same_button,
         ):
             button.pack(side="left", padx=(0, 3))
+
+        batch_row = ttk.Frame(left)
+        batch_row.pack(fill="x", pady=2)
+        ttk.Label(batch_row, text="批量等待（毫秒）").pack(side="left")
+        self.batch_delay_var = tk.StringVar(master=self, value="")
+        self.batch_delay_entry = ttk.Entry(
+            batch_row, textvariable=self.batch_delay_var, width=8
+        )
+        self.batch_delay_entry.pack(side="left", padx=(4, 4))
+        self.batch_delay_button = ttk.Button(
+            batch_row,
+            text="应用到选中",
+            width=11,
+            style="Quiet.TButton",
+            command=lambda: self._safe(self.apply_batch_delay),
+        )
+        self.batch_delay_button.pack(side="left")
 
         convert_row = ttk.Frame(left)
         convert_row.pack(fill="x", pady=2)
@@ -2023,8 +2228,8 @@ class EditorWindow(tk.Toplevel):
         bottom_row.pack(fill="x", pady=(8, 0))
         self.confirm_button = ttk.Button(
             bottom_row,
-            text="确定",
-            width=10,
+            text="应用修改",
+            width=12,
             style="Primary.TButton",
             command=lambda: self._safe(self.confirm),
         )
@@ -2049,16 +2254,6 @@ class EditorWindow(tk.Toplevel):
         self.form_frame.pack(fill="both", expand=True)
         # 标签列用 grid minsize 而不是固定字符宽度，大字号下不会被截断
         self.form_frame.grid_columnconfigure(0, minsize=EDITOR_FORM_LABEL_MIN_WIDTH)
-        bottom_right = ttk.Frame(self.right_frame)
-        bottom_right.pack(fill="x", pady=(6, 0))
-        self.apply_button = ttk.Button(
-            bottom_right,
-            text="应用修改",
-            width=12,
-            style="Primary.TButton",
-            command=lambda: self._safe(self.apply_form),
-        )
-        self.apply_button.pack(side="left")
 
     def _configure_columns(self):
         """列宽随字号缩放，保证大字号下类型等列的文字完整。"""
@@ -2077,6 +2272,10 @@ class EditorWindow(tk.Toplevel):
         让长等待行整行标黄压过斑马纹底色。
         """
         colors = theme.palette(model.ui_theme(self.app.config))
+        # 拖拽落点高亮最先配置，优先级最高，能压过斑马纹与长等待底色
+        self.tree.tag_configure(
+            "drop_target", background=colors["select_bg"], foreground=colors["select_text"]
+        )
         self.tree.tag_configure("disabled", foreground=colors["row_disabled_text"])
         self.tree.tag_configure("long_delay", background=colors["row_long_delay"])
         self.tree.tag_configure("zebra", background=colors["row_odd"])
@@ -2169,10 +2368,31 @@ class EditorWindow(tk.Toplevel):
             except Exception:
                 pass
 
-    def refresh_list(self, select_index=None):
+    def refresh_list(self, select_index=None, select_indices=None):
         self._stop_test()
-        if select_index is None:
-            select_index = self.selected_index
+        if select_indices is not None:
+            indices = []
+            for value in select_indices:
+                try:
+                    index = int(value)
+                except (TypeError, ValueError):
+                    continue
+                if 0 <= index < len(self.steps) and index not in indices:
+                    indices.append(index)
+            indices.sort()
+            if isinstance(select_index, int) and select_index in indices:
+                main_index = select_index
+            else:
+                main_index = indices[0] if indices else -1
+        else:
+            if select_index is None:
+                select_index = self.selected_index
+            if isinstance(select_index, int) and 0 <= select_index < len(self.steps):
+                indices = [select_index]
+                main_index = select_index
+            else:
+                indices = []
+                main_index = -1
         try:
             self._configure_columns()
             self._configure_row_tags()
@@ -2192,17 +2412,19 @@ class EditorWindow(tk.Toplevel):
                 )
             except Exception:
                 pass
-        if isinstance(select_index, int) and 0 <= select_index < len(self.steps):
-            self.selected_index = select_index
+        if indices:
+            self.selected_indices = list(indices)
+            self.selected_index = main_index
             try:
-                self.tree.selection_set(str(select_index))
-                self.tree.focus(str(select_index))
-                self.tree.see(str(select_index))
+                self.tree.selection_set([str(i) for i in indices])
+                self.tree.focus(str(main_index))
+                self.tree.see(str(main_index))
             except Exception:
                 pass
-            self._load_form(select_index)
+            self._load_form(main_index)
         else:
             self.selected_index = -1
+            self.selected_indices = []
             self._clear_form()
         self._update_buttons()
 
@@ -2210,6 +2432,7 @@ class EditorWindow(tk.Toplevel):
         self._stop_test()
         if not isinstance(index, int) or index < 0 or index >= len(self.steps):
             self.selected_index = -1
+            self.selected_indices = []
             try:
                 self.tree.selection_remove(*self.tree.selection())
             except Exception:
@@ -2218,6 +2441,7 @@ class EditorWindow(tk.Toplevel):
             self._update_buttons()
             return
         self.selected_index = index
+        self.selected_indices = [index]
         try:
             self.tree.selection_set(str(index))
             self.tree.focus(str(index))
@@ -2234,32 +2458,89 @@ class EditorWindow(tk.Toplevel):
             return
         if not selection:
             return
+        indices = []
+        for iid in selection:
+            try:
+                index = int(iid)
+            except (TypeError, ValueError):
+                continue
+            if 0 <= index < len(self.steps) and index not in indices:
+                indices.append(index)
+        if not indices:
+            return
+        indices.sort()
+        main_index = None
         try:
-            index = int(selection[0])
+            focus_iid = self.tree.focus()
+            if focus_iid:
+                focus_index = int(focus_iid)
+                if focus_index in indices:
+                    main_index = focus_index
         except (TypeError, ValueError):
+            main_index = None
+        if main_index is None:
+            if self.selected_index in indices:
+                main_index = self.selected_index
+            else:
+                main_index = indices[0]
+        if indices == self.selected_indices and main_index == self.selected_index:
             return
-        if index == self.selected_index:
-            return
-        self.select_step(index)
+        main_changed = main_index != self.selected_index
+        self.selected_indices = indices
+        self.selected_index = main_index
+        if main_changed:
+            self._load_form(main_index)
+        else:
+            self._update_header()
+        self._update_buttons()
+
+    def _update_header(self):
+        index = self.selected_index
+        if not (0 <= index < len(self.steps)):
+            text = "请选择左侧步骤"
+        else:
+            step_type = self.steps[index].get("type", "")
+            text = "第 %d 步：%s" % (index + 1, display.step_type_label(step_type))
+            if len(self.selected_indices) > 1:
+                text = "已选中 %d 项，当前编辑第 %d 步：%s" % (
+                    len(self.selected_indices),
+                    index + 1,
+                    display.step_type_label(step_type),
+                )
+        try:
+            self.header_var.set(text)
+        except Exception:
+            pass
 
     def _update_buttons(self):
+        indices = [
+            i for i in self.selected_indices if isinstance(i, int) and 0 <= i < len(self.steps)
+        ]
         has_selection = 0 <= self.selected_index < len(self.steps)
-        state = "normal" if has_selection else "disabled"
+        multi = len(indices) > 1
+        single_state = "normal" if has_selection else "disabled"
+        multi_state = "normal" if indices else "disabled"
         for button in (
             self.copy_button,
             self.delete_button,
-            self.up_button,
-            self.down_button,
             self.toggle_button,
-            self.debug_play_button,
-            self.apply_button,
+            self.select_same_button,
         ):
             try:
-                button.config(state=state)
+                button.config(state=multi_state)
             except Exception:
                 pass
+        for button in (self.up_button, self.down_button, self.debug_play_button):
+            try:
+                button.config(state="disabled" if multi else single_state)
+            except Exception:
+                pass
+        try:
+            self.batch_delay_button.config(state=multi_state)
+        except Exception:
+            pass
         convert_state = "disabled"
-        if has_selection:
+        if has_selection and not multi:
             step = self.steps[self.selected_index]
             if model.get_delay_ms(step) > _LONG_DELAY_MS:
                 convert_state = "normal"
@@ -2344,12 +2625,7 @@ class EditorWindow(tk.Toplevel):
         step = self.steps[index]
         step_type = step.get("type", "")
         self._form_step_type = step_type
-        try:
-            self.header_var.set(
-                "第 %d 步：%s" % (index + 1, display.step_type_label(step_type))
-            )
-        except Exception:
-            pass
+        self._update_header()
 
         master = self
         row = 0
@@ -2436,6 +2712,11 @@ class EditorWindow(tk.Toplevel):
                 [display.click_count_label(1), display.click_count_label(2)],
             )
             row += 1
+            modifiers_var = add_var("modifiers", step.get("modifiers", ""))
+            self._make_entry_row(
+                row, "修饰键（如 ctrl+shift）", modifiers_var, width=20
+            )
+            row += 1
             self.pick_coordinate_button = ttk.Button(
                 self.form_frame,
                 text="拾取坐标",
@@ -2496,6 +2777,11 @@ class EditorWindow(tk.Toplevel):
                 "duration_ms", display.format_number(step.get("duration_ms", 300))
             )
             self._make_entry_row(row, "拖拽时长（毫秒）", duration_var)
+            row += 1
+            modifiers_var = add_var("modifiers", step.get("modifiers", ""))
+            self._make_entry_row(
+                row, "修饰键（如 ctrl+shift）", modifiers_var, width=20
+            )
             row += 1
 
         elif step_type == "scroll":
@@ -2748,6 +3034,14 @@ class EditorWindow(tk.Toplevel):
                 if not current:
                     candidate["x"] = self._read_int("x", "X 坐标")
                     candidate["y"] = self._read_int("y", "Y 坐标")
+                modifiers_raw = self._get_str("modifiers").strip()
+                if modifiers_raw:
+                    try:
+                        modifier_vks = winapi.parse_modifiers(modifiers_raw)
+                    except ValueError as exc:
+                        raise ValueError("修饰键不合法：%s" % exc)
+                    if modifier_vks:
+                        candidate["modifiers"] = winapi.format_modifiers(modifier_vks)
             elif step_type == "drag":
                 for name, label in (
                     ("x", "起点 X 坐标"),
@@ -2763,6 +3057,14 @@ class EditorWindow(tk.Toplevel):
                     "鼠标按键",
                 )
                 candidate["duration_ms"] = self._read_number("duration_ms", "拖拽时长")
+                modifiers_raw = self._get_str("modifiers").strip()
+                if modifiers_raw:
+                    try:
+                        modifier_vks = winapi.parse_modifiers(modifiers_raw)
+                    except ValueError as exc:
+                        raise ValueError("修饰键不合法：%s" % exc)
+                    if modifier_vks:
+                        candidate["modifiers"] = winapi.format_modifiers(modifier_vks)
             elif step_type == "scroll":
                 candidate["dy"] = self._read_int("dy", "滚动格数")
             elif step_type == "key":
@@ -2841,6 +3143,21 @@ class EditorWindow(tk.Toplevel):
         self.refresh_list(select_index=index)
         return True
 
+    def _selected_step_indices(self):
+        indices = []
+        for value in self.selected_indices:
+            if isinstance(value, int) and 0 <= value < len(self.steps) and value not in indices:
+                indices.append(value)
+        if not indices and 0 <= self.selected_index < len(self.steps):
+            indices = [self.selected_index]
+        return sorted(indices)
+
+    def _insert_after_selection(self):
+        indices = self._selected_step_indices()
+        if indices:
+            return max(indices) + 1
+        return len(self.steps)
+
     def add_step(self, step_type=None):
         if step_type is None:
             try:
@@ -2856,8 +3173,7 @@ class EditorWindow(tk.Toplevel):
             if has_selection:
                 if not self.apply_form():
                     return
-            has_selection = 0 <= self.selected_index < len(self.steps)
-            insert_at = self.selected_index + 1 if has_selection else len(self.steps)
+            insert_at = self._insert_after_selection()
             picked = self._pick_region_with_hide()
             if picked is None:
                 return
@@ -2866,6 +3182,8 @@ class EditorWindow(tk.Toplevel):
                 step = model.make_wait_region_step(region, baseline, "match", "")
             except Exception:
                 return
+            # 新增动作默认带 50ms 执行前等待
+            step["delay_ms"] = NEW_STEP_DELAY_MS
             self.steps.insert(insert_at, step)
             self.refresh_list(insert_at)
             return
@@ -2873,29 +3191,41 @@ class EditorWindow(tk.Toplevel):
             step = model.default_step(step_type)
         except ValueError:
             return
-        insert_at = self.selected_index + 1 if has_selection else len(self.steps)
+        step["delay_ms"] = NEW_STEP_DELAY_MS
+        insert_at = self._insert_after_selection()
         self.steps.insert(insert_at, step)
         self.refresh_list(insert_at)
 
     def delete_selected(self):
-        index = self.selected_index
-        if not (0 <= index < len(self.steps)):
+        indices = self._selected_step_indices()
+        if not indices:
             return
         self._stop_test()
-        del self.steps[index]
-        new_index = index if index < len(self.steps) else len(self.steps) - 1
-        self.refresh_list(new_index)
+        for index in reversed(indices):
+            del self.steps[index]
+        new_index = min(indices[0], len(self.steps) - 1)
+        if new_index < 0:
+            self.refresh_list(-1)
+        else:
+            self.refresh_list(new_index)
 
     def duplicate_selected(self):
-        index = self.selected_index
-        if not (0 <= index < len(self.steps)):
+        indices = self._selected_step_indices()
+        if not indices:
             return
         self._stop_test()
-        duplicate = copy.deepcopy(self.steps[index])
-        self.steps.insert(index + 1, duplicate)
-        self.refresh_list(index + 1)
+        copies = [copy.deepcopy(self.steps[i]) for i in indices]
+        insert_at = indices[-1] + 1
+        self.steps[insert_at:insert_at] = copies
+        new_indices = list(range(insert_at, insert_at + len(copies)))
+        if len(new_indices) == 1:
+            self.refresh_list(new_indices[0])
+        else:
+            self.refresh_list(new_indices[0], select_indices=new_indices)
 
     def move_selected(self, delta):
+        if len(self.selected_indices) > 1:
+            return
         index = self.selected_index
         if not (0 <= index < len(self.steps)):
             return
@@ -2910,15 +3240,261 @@ class EditorWindow(tk.Toplevel):
         self.refresh_list(new_index)
 
     def toggle_enabled(self):
-        index = self.selected_index
-        if not (0 <= index < len(self.steps)):
+        indices = self._selected_step_indices()
+        if not indices:
             return
-        step = self.steps[index]
-        if model.is_enabled(step):
-            step["enabled"] = False
+        for index in indices:
+            step = self.steps[index]
+            if model.is_enabled(step):
+                step["enabled"] = False
+            else:
+                step.pop("enabled", None)
+        main_index = self.selected_index if self.selected_index in indices else indices[0]
+        if len(indices) == 1:
+            self.refresh_list(main_index)
         else:
-            step.pop("enabled", None)
-        self.refresh_list(index)
+            self.refresh_list(main_index, select_indices=indices)
+
+    # ---------- 复制/粘贴快捷键 ----------
+    def copy_selected_to_clipboard(self):
+        indices = self._selected_step_indices()
+        if not indices:
+            return False
+        self._clipboard_steps = [copy.deepcopy(self.steps[i]) for i in indices]
+        self.app.set_status("已复制 %d 个动作" % len(self._clipboard_steps))
+        return True
+
+    def paste_clipboard(self):
+        if not self._clipboard_steps:
+            return False
+        self._stop_test()
+        insert_at = self._insert_after_selection()
+        copies = [copy.deepcopy(step) for step in self._clipboard_steps]
+        self.steps[insert_at:insert_at] = copies
+        new_indices = list(range(insert_at, insert_at + len(copies)))
+        if len(new_indices) == 1:
+            self.refresh_list(new_indices[0])
+        else:
+            self.refresh_list(new_indices[0], select_indices=new_indices)
+        self.app.set_status("已粘贴 %d 个动作" % len(copies))
+        return True
+
+    def _on_copy_key(self, event=None):
+        self.copy_selected_to_clipboard()
+        return "break"
+
+    def _on_paste_key(self, event=None):
+        self.paste_clipboard()
+        return "break"
+
+    def _on_duplicate_key(self, event=None):
+        self.duplicate_selected()
+        return "break"
+
+    # ---------- 批量等待时间 ----------
+    def apply_batch_delay(self):
+        indices = self._selected_step_indices()
+        if not indices:
+            return False
+        try:
+            raw = self.batch_delay_var.get().strip() if self.batch_delay_var is not None else ""
+        except Exception:
+            raw = ""
+        if not raw or not _NUMBER_RE.match(raw):
+            try:
+                messagebox.showerror("字段错误", "批量等待 必须是数字")
+            except Exception:
+                pass
+            return False
+        value = float(raw) if "." in raw else int(raw)
+        if value < 0:
+            try:
+                messagebox.showerror("字段错误", "批量等待 必须是不小于 0 的数字")
+            except Exception:
+                pass
+            return False
+        for index in indices:
+            step = self.steps[index]
+            if value:
+                step["delay_ms"] = value
+            else:
+                step.pop("delay_ms", None)
+        main_index = self.selected_index if self.selected_index in indices else indices[0]
+        if len(indices) == 1:
+            self.refresh_list(main_index)
+        else:
+            self.refresh_list(main_index, select_indices=indices)
+        self.app.set_status(
+            "已为 %d 个动作设置等待时间 %s 毫秒"
+            % (len(indices), display.format_number(value))
+        )
+        return True
+
+    # ---------- 选中相同动作 ----------
+    def select_same_steps(self):
+        base_index = self.selected_index
+        if not (0 <= base_index < len(self.steps)):
+            indices = self._selected_step_indices()
+            if not indices:
+                return 0
+            base_index = indices[0]
+        signature = _action_signature(self.steps[base_index])
+        matches = [
+            index
+            for index, step in enumerate(self.steps)
+            if _action_signature(step) == signature
+        ]
+        if not matches:
+            return 0
+        main_index = base_index if base_index in matches else matches[0]
+        self.selected_indices = list(matches)
+        self.selected_index = main_index
+        try:
+            self.tree.selection_set([str(i) for i in matches])
+            self.tree.focus(str(main_index))
+            self.tree.see(str(main_index))
+        except Exception:
+            pass
+        self._update_header()
+        self._update_buttons()
+        self.app.set_status("已选中 %d 个相同动作（忽略等待时间）" % len(matches))
+        return len(matches)
+
+    # ---------- 拖拽调整顺序 ----------
+    def _clear_drop_target(self):
+        for iid in getattr(self, "_drop_tagged", []):
+            try:
+                tags = list(self.tree.item(iid, "tags"))
+                if "drop_target" in tags:
+                    tags.remove("drop_target")
+                    self.tree.item(iid, tags=tags)
+            except Exception:
+                pass
+        self._drop_tagged = []
+
+    def _show_drop_target(self, insert_at):
+        self._clear_drop_target()
+        try:
+            children = self.tree.get_children()
+        except Exception:
+            return
+        if 0 <= insert_at < len(children):
+            iid = children[insert_at]
+            try:
+                tags = list(self.tree.item(iid, "tags"))
+                if "drop_target" not in tags:
+                    tags.append("drop_target")
+                    self.tree.item(iid, tags=tags)
+                self._drop_tagged = [iid]
+            except Exception:
+                pass
+
+    def _drop_target_at(self, y):
+        try:
+            children = self.tree.get_children()
+        except Exception:
+            children = ()
+        for position, iid in enumerate(children):
+            try:
+                bbox = self.tree.bbox(iid)
+            except Exception:
+                bbox = None
+            if not bbox:
+                continue
+            top = int(bbox[1])
+            height = int(bbox[3])
+            if y < top + height / 2.0:
+                return position
+        return len(children)
+
+    def _on_tree_press(self, event):
+        self._drag_state = None
+        try:
+            iid = self.tree.identify_row(event.y)
+        except Exception:
+            iid = ""
+        if not iid:
+            return
+        try:
+            index = int(iid)
+        except (TypeError, ValueError):
+            return
+        try:
+            already_selected = iid in self.tree.selection()
+        except Exception:
+            already_selected = False
+        if already_selected:
+            moving = []
+            for selected_iid in self.tree.selection():
+                try:
+                    selected_index = int(selected_iid)
+                except (TypeError, ValueError):
+                    continue
+                if 0 <= selected_index < len(self.steps):
+                    moving.append(selected_index)
+            moving = sorted(set(moving)) or [index]
+        else:
+            moving = [index]
+        self._drag_state = {
+            "index": index,
+            "x": int(event.x),
+            "y": int(event.y),
+            "dragging": False,
+            "moving": moving,
+            "insert_at": index,
+        }
+
+    def _on_tree_drag(self, event):
+        state = self._drag_state
+        if not state:
+            return
+        if not state["dragging"]:
+            if (
+                abs(int(event.y) - state["y"]) < TREE_DRAG_THRESHOLD
+                and abs(int(event.x) - state["x"]) < TREE_DRAG_THRESHOLD
+            ):
+                return
+            state["dragging"] = True
+            try:
+                self.tree.config(cursor="fleur")
+            except Exception:
+                pass
+        target = self._drop_target_at(int(event.y))
+        state["insert_at"] = target
+        self._show_drop_target(target)
+        return "break"
+
+    def _on_tree_release(self, event=None):
+        state = self._drag_state
+        self._drag_state = None
+        if not state:
+            return
+        self._clear_drop_target()
+        if not state["dragging"]:
+            return
+        try:
+            self.tree.config(cursor="")
+        except Exception:
+            pass
+        moving = [
+            index for index in state["moving"] if 0 <= index < len(self.steps)
+        ]
+        if not moving:
+            return "break"
+        insert_at = state["insert_at"]
+        new_steps = _reorder_steps(self.steps, moving, insert_at)
+        if new_steps == self.steps:
+            return "break"
+        self._stop_test()
+        self.steps[:] = new_steps
+        removed_before = sum(1 for index in moving if index < insert_at)
+        new_target = max(0, min(insert_at - removed_before, len(self.steps) - len(moving)))
+        new_indices = list(range(new_target, new_target + len(moving)))
+        if len(new_indices) == 1:
+            self.refresh_list(new_indices[0])
+        else:
+            self.refresh_list(new_indices[0], select_indices=new_indices)
+        return "break"
 
     def convert_long_delay_to_wait(self):
         index = self.selected_index
@@ -3137,18 +3713,16 @@ class EditorWindow(tk.Toplevel):
     def _restore_editor_window(self):
         if self._closed:
             return
-        try:
-            self.deiconify()
-        except Exception:
-            pass
-        try:
-            self.lift()
-        except Exception:
-            pass
-        try:
-            self.grab_set()
-        except Exception:
-            pass
+        for action in (
+            lambda: self.deiconify(),
+            lambda: self.state("normal"),
+            lambda: self.lift(),
+            lambda: self.grab_set(),
+        ):
+            try:
+                action()
+            except Exception:
+                pass
 
     def _on_debug_done(self, result):
         self._restore_editor_window()

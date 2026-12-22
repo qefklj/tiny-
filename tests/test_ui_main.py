@@ -617,11 +617,93 @@ class TestMacroApp(unittest.TestCase):
                     flow=flow, hide_main=True, on_finished=finished.append
                 )
             )
-            self.assertEqual(app.root.state(), "withdrawn")
+            self.assertTrue(app._main_hidden_for_playback)
             app.stop_playback()
         app.root.update()
+        self.assertFalse(app._main_hidden_for_playback)
         self.assertEqual(app.root.state(), "normal")
         self.assertEqual(len(finished), 1)
+
+    # ---------- 5b2. 任务栏标题读秒 ----------
+    def test_recording_title_shows_elapsed_clock(self):
+        with mock.patch("ui.Recorder", FakeRecorder):
+            app = self.make_app()
+            self.assertEqual(app.root.title(), "tiny+")
+            self.assertTrue(app.start_recording())
+            app._record_started_at = time.monotonic() - 65.2
+            reached = pump(
+                app.root,
+                timeout=1.0,
+                predicate=lambda: app.root.title() == "tiny+ · 录制 01:05",
+            )
+            self.assertTrue(reached, "录制标题未读秒：%s" % app.root.title())
+            app.stop_recording()
+        self.assertEqual(app.root.title(), "tiny+")
+        self.assertEqual(app._title_phase, "idle")
+
+    def test_playback_title_shows_loop_and_clock(self):
+        app = self.make_app()
+        flow = make_flow(
+            [{"type": "sleep", "ms": 500}],
+            settings={"speed": 1.0, "loops": 2, "loop_interval_ms": 0},
+        )
+        self.assertTrue(app.start_playback(flow=flow))
+        app._playback_started_at = time.monotonic() - 65.2
+        reached = pump(
+            app.root,
+            timeout=1.0,
+            predicate=lambda: app.root.title() == "tiny+ · 回放 1/2 01:05",
+        )
+        self.assertTrue(reached, "回放标题未显示轮数与读秒：%s" % app.root.title())
+        self.assertTrue(pump(app.root, timeout=5.0, predicate=lambda: not app.playing))
+        self.assertEqual(app.root.title(), "tiny+")
+
+    def test_playback_title_shows_infinite_loop(self):
+        app = self.make_app()
+        flow = make_flow(
+            [{"type": "sleep", "ms": 1000}],
+            settings={"speed": 1.0, "loops": 0, "loop_interval_ms": 0},
+        )
+        self.assertTrue(app.start_playback(flow=flow))
+        reached = pump(
+            app.root,
+            timeout=1.0,
+            predicate=lambda: app.root.title().startswith("tiny+ · 回放 第 1 轮 "),
+        )
+        self.assertTrue(reached, "无限循环标题不正确：%s" % app.root.title())
+        app.stop_playback()
+        self.assertTrue(pump(app.root, timeout=5.0, predicate=lambda: not app.playing))
+        self.assertEqual(app.root.title(), "tiny+")
+
+    def test_countdown_title_shows_remaining_seconds(self):
+        app = self.make_app()
+        app.config["playback"]["countdown_ms"] = "3000"
+        flow = make_flow([{"type": "sleep", "ms": 20}])
+        with self.patch_esc_watcher():
+            self.assertTrue(app.start_playback(flow=flow))
+            self.assertEqual(app.root.title(), "tiny+ · 即将回放 3 秒")
+            reached = pump(
+                app.root,
+                timeout=1.8,
+                predicate=lambda: app.root.title() == "tiny+ · 即将回放 2 秒",
+            )
+            self.assertTrue(reached, "倒计时标题未更新：%s" % app.root.title())
+            app.stop_playback()
+        self.assertEqual(app.root.title(), "tiny+")
+
+    def test_play_done_restores_window_and_calls_finished_on_error(self):
+        app = self.make_app()
+        app._main_hidden_for_playback = True
+        app._title_phase = "play"
+        finished = []
+        result = player.PlayResult(status="aborted", executed_loops=0, total_steps=1)
+        with mock.patch.object(app, "_set_busy_state", side_effect=RuntimeError("boom")):
+            with self.assertRaises(RuntimeError):
+                app._on_play_done(result, True, finished.append)
+        self.assertFalse(app._main_hidden_for_playback)
+        self.assertEqual(app.root.title(), "tiny+")
+        self.assertEqual(len(finished), 1)
+        self.assertFalse(app.playing)
 
     def test_playback_progress_and_loop_events(self):
         app = self.make_app()

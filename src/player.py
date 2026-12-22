@@ -68,7 +68,31 @@ def _do_mouse_move(step, screen_size):
     return "OK", "", ""
 
 
+def _step_modifier_vks(step) -> list:
+    """步骤的 modifiers 字段转修饰键 vk 列表；空/缺省返回空列表。"""
+    spec = step.get("modifiers")
+    if not spec:
+        return []
+    return winapi.parse_modifiers(spec)
+
+
+def _press_modifiers(vks) -> None:
+    if vks:
+        winapi.send_inputs([winapi.key_input(vk, up=False) for vk in vks])
+
+
+def _release_modifiers_quietly(vks) -> None:
+    # 异常/中止路径补发修饰键抬起；补发失败不能掩盖原始错误
+    if not vks:
+        return
+    try:
+        winapi.send_inputs([winapi.key_input(vk, up=True) for vk in reversed(vks)])
+    except Exception:
+        pass
+
+
 def _do_click(step, stop_event, screen_size):
+    modifier_vks = _step_modifier_vks(step)
     if "x" in step and "y" in step:
         x = int(step["x"])
         y = int(step["y"])
@@ -80,21 +104,32 @@ def _do_click(step, stop_event, screen_size):
     button = step.get("button", "left")
     down_flag, up_flag = _button_flags(button)
     count = int(step.get("count", 1))
-    for index in range(count):
-        if stop_event.is_set():
-            return "ABORTED", "", ""
-        _send_mouse(down_flag, x, y, screen_size)
-        if stop_event.is_set():
-            _release_button_quietly(up_flag, x, y, screen_size)
-            return "ABORTED", "", ""
+    if stop_event.is_set():
+        return "ABORTED", "", ""
+    if modifier_vks:
         try:
-            _send_mouse(up_flag, x, y, screen_size)
+            _press_modifiers(modifier_vks)
         except Exception:
-            _release_button_quietly(up_flag, x, y, screen_size)
+            _release_modifiers_quietly(modifier_vks)
             raise
-        if index + 1 < count and stop_event.wait(_DOUBLE_CLICK_GAP_S):
-            _release_button_quietly(up_flag, x, y, screen_size)
-            return "ABORTED", "", ""
+    try:
+        for index in range(count):
+            if stop_event.is_set():
+                return "ABORTED", "", ""
+            _send_mouse(down_flag, x, y, screen_size)
+            if stop_event.is_set():
+                _release_button_quietly(up_flag, x, y, screen_size)
+                return "ABORTED", "", ""
+            try:
+                _send_mouse(up_flag, x, y, screen_size)
+            except Exception:
+                _release_button_quietly(up_flag, x, y, screen_size)
+                raise
+            if index + 1 < count and stop_event.wait(_DOUBLE_CLICK_GAP_S):
+                _release_button_quietly(up_flag, x, y, screen_size)
+                return "ABORTED", "", ""
+    finally:
+        _release_modifiers_quietly(modifier_vks)
     return "OK", "", ""
 
 
@@ -106,12 +141,19 @@ def _do_drag(step, stop_event, speed, screen_size):
     button = step.get("button", "left")
     duration_ms = float(step.get("duration_ms", 300))
     down_flag, up_flag = _button_flags(button)
+    modifier_vks = _step_modifier_vks(step)
     _send_mouse(winapi.MOUSEEVENTF_MOVE, start_x, start_y, screen_size)
     if stop_event.is_set():
         return "ABORTED", "", ""
-    _send_mouse(down_flag, start_x, start_y, screen_size)
+    if modifier_vks:
+        try:
+            _press_modifiers(modifier_vks)
+        except Exception:
+            _release_modifiers_quietly(modifier_vks)
+            raise
     current_x, current_y = start_x, start_y
     try:
+        _send_mouse(down_flag, start_x, start_y, screen_size)
         if duration_ms > 0:
             scaled_ms = duration_ms / speed
             step_count = max(1, int(round(scaled_ms / 10.0)))
@@ -132,6 +174,8 @@ def _do_drag(step, stop_event, speed, screen_size):
     except Exception:
         _release_button_quietly(up_flag, current_x, current_y, screen_size)
         raise
+    finally:
+        _release_modifiers_quietly(modifier_vks)
     return "OK", "", ""
 
 

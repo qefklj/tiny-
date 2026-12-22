@@ -161,6 +161,93 @@ class TestClicksAndDelay(unittest.TestCase):
         self.assertEqual(builder.get_steps(), [])
 
 
+class TestModifierClicks(unittest.TestCase):
+    def test_ctrl_click_writes_modifiers(self):
+        builder = make_builder()
+        builder.handle_event(key_down(winapi.VK_CONTROL, 1.0))
+        press_and_release(builder, 100, 100, 1.05)
+        builder.handle_event(key_up(winapi.VK_CONTROL, 1.15))
+        steps = builder.get_steps()
+        self.assertEqual(
+            steps, [{"type": "click", "x": 100, "y": 100, "modifiers": "ctrl"}]
+        )
+        self.assertEqual(model.validate_step(steps[0]), [])
+
+    def test_modifiers_normalized_order(self):
+        builder = make_builder()
+        builder.handle_event(key_down(winapi.VK_SHIFT, 1.0))
+        builder.handle_event(key_down(winapi.VK_CONTROL, 1.02))
+        press_and_release(builder, 50, 60, 1.05, button="right")
+        builder.handle_event(key_up(winapi.VK_CONTROL, 1.12))
+        builder.handle_event(key_up(winapi.VK_SHIFT, 1.14))
+        steps = builder.get_steps()
+        self.assertEqual(
+            steps,
+            [
+                {
+                    "type": "click",
+                    "x": 50,
+                    "y": 60,
+                    "button": "right",
+                    "modifiers": "ctrl+shift",
+                }
+            ],
+        )
+        self.assertEqual(model.validate_step(steps[0]), [])
+
+    def test_plain_click_has_no_modifiers_field(self):
+        builder = make_builder()
+        press_and_release(builder, 10, 20, 1.0)
+        self.assertNotIn("modifiers", builder.get_steps()[0])
+
+    def test_modifier_released_before_click_not_recorded(self):
+        builder = make_builder()
+        builder.handle_event(key_down(winapi.VK_CONTROL, 1.0))
+        builder.handle_event(key_up(winapi.VK_CONTROL, 1.02))
+        press_and_release(builder, 10, 20, 1.05)
+        self.assertNotIn("modifiers", builder.get_steps()[0])
+
+    def test_ctrl_double_click_merged(self):
+        builder = make_builder()
+        builder.handle_event(key_down(winapi.VK_CONTROL, 1.0))
+        press_and_release(builder, 100, 100, 1.05, hold=0.02)
+        press_and_release(builder, 101, 100, 1.10, hold=0.02)
+        builder.handle_event(key_up(winapi.VK_CONTROL, 1.20))
+        steps = builder.get_steps()
+        self.assertEqual(len(steps), 1)
+        self.assertEqual(steps[0]["count"], 2)
+        self.assertEqual(steps[0]["modifiers"], "ctrl")
+        self.assertEqual(steps[0]["x"], 100)
+        self.assertEqual(model.validate_step(steps[0]), [])
+
+    def test_plain_click_then_ctrl_click_not_merged(self):
+        builder = make_builder()
+        press_and_release(builder, 100, 100, 1.05, hold=0.02)
+        builder.handle_event(key_down(winapi.VK_CONTROL, 1.08))
+        press_and_release(builder, 100, 100, 1.10, hold=0.02)
+        builder.handle_event(key_up(winapi.VK_CONTROL, 1.20))
+        steps = builder.get_steps()
+        self.assertEqual(len(steps), 2)
+        self.assertNotIn("modifiers", steps[0])
+        self.assertEqual(steps[1]["modifiers"], "ctrl")
+        self.assertNotIn("count", steps[1])
+
+    def test_ctrl_drag_writes_modifiers(self):
+        builder = make_builder()
+        builder.handle_event(key_down(winapi.VK_CONTROL, 1.0))
+        builder.handle_event(mouse_down(100, 100, 1.05))
+        builder.handle_event(mouse_move(130, 140, 1.10))
+        builder.handle_event(mouse_up(130, 140, 1.15))
+        builder.handle_event(key_up(winapi.VK_CONTROL, 1.20))
+        steps = builder.get_steps()
+        self.assertEqual(len(steps), 1)
+        self.assertEqual(steps[0]["type"], "drag")
+        self.assertEqual(steps[0]["modifiers"], "ctrl")
+        self.assertEqual(steps[0]["x"], 100)
+        self.assertEqual(steps[0]["to_x"], 130)
+        self.assertEqual(model.validate_step(steps[0]), [])
+
+
 class TestDoubleClick(unittest.TestCase):
     def test_double_click_merged_within_time(self):
         builder = make_builder()
@@ -559,7 +646,7 @@ class TestInsertWaitHere(unittest.TestCase):
         self.assertEqual(step["min_match_ratio"], 0.9)
         self.assertEqual(step["stable_hits"], 2)
         self.assertEqual(step["poll_ms"], 100)
-        self.assertEqual(step["timeout_ms"], 30000)
+        self.assertEqual(step["timeout_ms"], 1800000)
         self.assertEqual(step["on_timeout"], "fail")
         self.assertEqual(step["comment"], "鼠标位置条件 (960, 540)")
         self.assertNotIn("delay_ms", step)

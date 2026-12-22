@@ -380,6 +380,151 @@ class TestMouse(unittest.TestCase):
             root.destroy()
 
 
+class TestModifierClicks(unittest.TestCase):
+    @staticmethod
+    def _run_with_capture(func):
+        sent = []
+
+        def fake_send(items):
+            sent.extend(items)
+
+        with mock.patch.object(winapi, "send_inputs", side_effect=fake_send):
+            result = func()
+        return result, sent
+
+    @staticmethod
+    def _describe(items):
+        events = []
+        for item in items:
+            if int(item.type) == winapi.INPUT_KEYBOARD:
+                events.append(
+                    (
+                        "key",
+                        int(item.ki.wVk),
+                        bool(int(item.ki.dwFlags) & winapi.KEYEVENTF_KEYUP),
+                    )
+                )
+            else:
+                flags = int(item.mi.dwFlags) & ~winapi.MOUSEEVENTF_ABSOLUTE
+                events.append(("mouse", flags))
+        return events
+
+    def test_click_with_ctrl_presses_and_releases_modifier(self):
+        step = {"type": "click", "x": 10, "y": 20, "modifiers": "ctrl"}
+        result, sent = self._run_with_capture(
+            lambda: player._do_click(step, threading.Event(), (1920, 1080))
+        )
+        self.assertEqual(result[0], "OK")
+        events = self._describe(sent)
+        self.assertEqual(
+            events,
+            [
+                ("mouse", winapi.MOUSEEVENTF_MOVE),
+                ("key", winapi.VK_CONTROL, False),
+                ("mouse", winapi.MOUSEEVENTF_LEFTDOWN),
+                ("mouse", winapi.MOUSEEVENTF_LEFTUP),
+                ("key", winapi.VK_CONTROL, True),
+            ],
+        )
+
+    def test_double_click_with_ctrl_keeps_modifier_held(self):
+        step = {
+            "type": "click",
+            "x": 10,
+            "y": 20,
+            "count": 2,
+            "modifiers": "ctrl+shift",
+        }
+        result, sent = self._run_with_capture(
+            lambda: player._do_click(step, threading.Event(), (1920, 1080))
+        )
+        self.assertEqual(result[0], "OK")
+        events = self._describe(sent)
+        self.assertEqual(
+            events[0], ("mouse", winapi.MOUSEEVENTF_MOVE)
+        )
+        self.assertEqual(events[1], ("key", winapi.VK_CONTROL, False))
+        self.assertEqual(events[2], ("key", winapi.VK_SHIFT, False))
+        self.assertEqual(
+            events[-2:],
+            [("key", winapi.VK_SHIFT, True), ("key", winapi.VK_CONTROL, True)],
+        )
+        downs = [event for event in events if event == ("mouse", winapi.MOUSEEVENTF_LEFTDOWN)]
+        self.assertEqual(len(downs), 2)
+
+    def test_drag_with_modifiers_presses_before_and_releases_after(self):
+        step = {
+            "type": "drag",
+            "x": 10,
+            "y": 20,
+            "to_x": 40,
+            "to_y": 50,
+            "duration_ms": 0,
+            "modifiers": "alt",
+        }
+        result, sent = self._run_with_capture(
+            lambda: player._do_drag(step, threading.Event(), 1.0, (1920, 1080))
+        )
+        self.assertEqual(result[0], "OK")
+        events = self._describe(sent)
+        self.assertEqual(events[0], ("mouse", winapi.MOUSEEVENTF_MOVE))
+        self.assertEqual(events[1], ("key", winapi.VK_MENU, False))
+        self.assertEqual(events[2], ("mouse", winapi.MOUSEEVENTF_LEFTDOWN))
+        self.assertEqual(events[-2], ("mouse", winapi.MOUSEEVENTF_LEFTUP))
+        self.assertEqual(events[-1], ("key", winapi.VK_MENU, True))
+
+    def test_click_aborted_before_start_sends_nothing(self):
+        stop_event = threading.Event()
+        stop_event.set()
+        step = {"type": "click", "x": 10, "y": 20, "modifiers": "ctrl"}
+        result, sent = self._run_with_capture(
+            lambda: player._do_click(step, stop_event, (1920, 1080))
+        )
+        self.assertEqual(result[0], "ABORTED")
+        self.assertEqual(
+            [event for event in self._describe(sent) if event[0] == "key"], []
+        )
+
+    def test_modifiers_released_when_mouse_button_fails(self):
+        sent = []
+        calls = {"mouse_down": 0}
+
+        def fake_send(items):
+            for item in items:
+                if int(item.type) == winapi.INPUT_MOUSE:
+                    flags = int(item.mi.dwFlags) & ~winapi.MOUSEEVENTF_ABSOLUTE
+                    if flags == winapi.MOUSEEVENTF_LEFTDOWN:
+                        calls["mouse_down"] += 1
+                        if calls["mouse_down"] == 1:
+                            raise OSError("模拟发送失败")
+            sent.extend(items)
+
+        step = {"type": "click", "x": 10, "y": 20, "modifiers": "ctrl"}
+        with mock.patch.object(winapi, "send_inputs", side_effect=fake_send):
+            with self.assertRaises(OSError):
+                player._do_click(step, threading.Event(), (1920, 1080))
+        events = self._describe(sent)
+        self.assertIn(("key", winapi.VK_CONTROL, False), events)
+        self.assertEqual(events[-1], ("key", winapi.VK_CONTROL, True))
+
+    def test_click_without_modifiers_has_no_key_events(self):
+        step = {"type": "click", "x": 10, "y": 20}
+        result, sent = self._run_with_capture(
+            lambda: player._do_click(step, threading.Event(), (1920, 1080))
+        )
+        self.assertEqual(result[0], "OK")
+        events = self._describe(sent)
+        self.assertEqual([event for event in events if event[0] == "key"], [])
+        self.assertEqual(
+            events,
+            [
+                ("mouse", winapi.MOUSEEVENTF_MOVE),
+                ("mouse", winapi.MOUSEEVENTF_LEFTDOWN),
+                ("mouse", winapi.MOUSEEVENTF_LEFTUP),
+            ],
+        )
+
+
 class TestKeyboard(unittest.TestCase):
     def test_copy_paste_with_tab(self):
         root, entry1, entry2 = make_entry_window()

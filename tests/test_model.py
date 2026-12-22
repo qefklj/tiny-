@@ -88,7 +88,7 @@ class TestConstants(unittest.TestCase):
                 "min_match_ratio": 0.9,
                 "stable_hits": 2,
                 "poll_ms": 100,
-                "timeout_ms": 30000,
+                "timeout_ms": 1800000,
                 "on_timeout": "fail",
             },
         )
@@ -159,7 +159,7 @@ class TestFlowBuilding(unittest.TestCase):
                 "min_match_ratio": 0.9,
                 "stable_hits": 2,
                 "poll_ms": 100,
-                "timeout_ms": 30000,
+                "timeout_ms": 1800000,
                 "on_timeout": "fail",
             },
         )
@@ -339,6 +339,24 @@ class TestValidation(unittest.TestCase):
         self.assert_step_error({"type": "drag", "x": 0, "y": 0, "to_x": 0, "to_y": 0, "button": "x"}, "鼠标按键")
         self.assert_step_error({"type": "drag", "x": 0, "y": 0, "to_x": 0, "to_y": 0, "duration_ms": -1}, "拖拽时长")
         self.assertEqual(model.validate_step(model.default_step("drag")), [])
+
+        # 修饰键点击/拖拽：可选字段，空串合法，非文本/非法组合报错
+        self.assertEqual(model.validate_step({"type": "click", "x": 1, "y": 2, "modifiers": "ctrl"}), [])
+        self.assertEqual(model.validate_step({"type": "click", "x": 1, "y": 2, "modifiers": "ctrl+shift"}), [])
+        self.assertEqual(model.validate_step({"type": "click", "x": 1, "y": 2, "modifiers": ""}), [])
+        self.assertEqual(
+            model.validate_step(
+                {"type": "drag", "x": 0, "y": 0, "to_x": 1, "to_y": 1, "modifiers": "alt"}
+            ),
+            [],
+        )
+        self.assert_step_error({"type": "click", "x": 1, "y": 2, "modifiers": 123}, "修饰键")
+        self.assert_step_error({"type": "click", "x": 1, "y": 2, "modifiers": "ctrl+a"}, "修饰键")
+        self.assert_step_error({"type": "click", "x": 1, "y": 2, "modifiers": "ctrl+"}, "修饰键")
+        self.assert_step_error(
+            {"type": "drag", "x": 0, "y": 0, "to_x": 1, "to_y": 1, "modifiers": "unknown"},
+            "修饰键",
+        )
 
         self.assert_step_error({"type": "scroll", "dy": 1.5}, "滚动格数")
         self.assert_step_error({"type": "scroll", "dy": "1"}, "滚动格数")
