@@ -1004,6 +1004,152 @@ class EditorTestBase(unittest.TestCase):
         self.assertEqual(editor.select_same_steps(), 1)
         self.assertEqual(editor.selected_indices, [3])
 
+    def test_action_signature_normalizes_defaults(self):
+        same_pairs = [
+            (
+                {"type": "click", "x": 10, "y": 20},
+                {
+                    "type": "click",
+                    "x": 10,
+                    "y": 20,
+                    "button": "left",
+                    "count": 1,
+                    "delay_ms": 200,
+                },
+            ),
+            (
+                {"type": "key", "keys": "ctrl+c"},
+                {"type": "key", "keys": "CTRL+C", "action": "press", "delay_ms": 50},
+            ),
+            (
+                {
+                    "type": "drag",
+                    "x": 1,
+                    "y": 2,
+                    "to_x": 3,
+                    "to_y": 4,
+                    "duration_ms": 300,
+                },
+                {
+                    "type": "drag",
+                    "x": 1,
+                    "y": 2,
+                    "to_x": 3,
+                    "to_y": 4,
+                    "button": "left",
+                    "duration_ms": 300,
+                    "delay_ms": 10,
+                },
+            ),
+            (
+                {"type": "click", "x": 1, "y": 2, "modifiers": "shift+ctrl"},
+                {
+                    "type": "click",
+                    "x": 1,
+                    "y": 2,
+                    "modifiers": "ctrl+shift",
+                    "button": "left",
+                    "count": 1,
+                },
+            ),
+            (
+                {"type": "sleep", "ms": 100},
+                {"type": "sleep", "ms": 100.0, "comment": "x", "enabled": False},
+            ),
+        ]
+        for left, right in same_pairs:
+            self.assertEqual(
+                ui._action_signature(left),
+                ui._action_signature(right),
+                (left, right),
+            )
+        different_pairs = [
+            ({"type": "click", "x": 1, "y": 2}, {"type": "click", "x": 1, "y": 3}),
+            (
+                {"type": "click", "x": 1, "y": 2},
+                {"type": "click", "x": 1, "y": 2, "count": 2},
+            ),
+            (
+                {"type": "click", "x": 1, "y": 2},
+                {"type": "click", "x": 1, "y": 2, "button": "right"},
+            ),
+            (
+                {"type": "click", "x": 1, "y": 2},
+                {"type": "click", "x": 1, "y": 2, "modifiers": "ctrl"},
+            ),
+            ({"type": "click"}, {"type": "click", "x": 0, "y": 0}),
+            ({"type": "sleep", "ms": 100}, {"type": "sleep", "ms": 200}),
+            (
+                {"type": "drag", "x": 1, "y": 2, "to_x": 3, "to_y": 4, "duration_ms": 300},
+                {"type": "drag", "x": 1, "y": 2, "to_x": 3, "to_y": 4, "duration_ms": 500},
+            ),
+        ]
+        for left, right in different_pairs:
+            self.assertNotEqual(
+                ui._action_signature(left),
+                ui._action_signature(right),
+                (left, right),
+            )
+
+    def test_select_same_after_form_edit_and_batch_delay(self):
+        flow = make_flow(
+            [
+                {"type": "click", "x": 10, "y": 20},
+                {"type": "click", "x": 10, "y": 20},
+                {"type": "key", "keys": "ctrl+c"},
+                {"type": "key", "keys": "ctrl+c"},
+                {
+                    "type": "drag",
+                    "x": 1,
+                    "y": 2,
+                    "to_x": 3,
+                    "to_y": 4,
+                    "duration_ms": 300,
+                },
+                {
+                    "type": "drag",
+                    "x": 1,
+                    "y": 2,
+                    "to_x": 3,
+                    "to_y": 4,
+                    "duration_ms": 300,
+                },
+            ]
+        )
+        editor = self.open_with_flow(flow)
+        # 通过右侧表单修改执行前等待并应用：表单会把 button/count 等默认字段显式写回
+        editor.select_step(0)
+        editor.field_vars["delay_ms"].set("200")
+        self.assertTrue(editor.apply_form())
+        self.assertEqual(editor.steps[0]["button"], "left")
+        self.assertEqual(editor.steps[0]["count"], 1)
+        self.assertEqual(editor.steps[0]["delay_ms"], 200)
+        self.assertEqual(editor.select_same_steps(), 2)
+        self.assertEqual(editor.selected_indices, [0, 1])
+
+        # 批量等待后再次选中相同动作仍匹配
+        editor.batch_delay_var.set("80")
+        self.assertTrue(editor.apply_batch_delay())
+        editor.select_step(0)
+        self.assertEqual(editor.select_same_steps(), 2)
+        self.assertEqual(editor.selected_indices, [0, 1])
+
+        # 按键步骤：表单应用后补齐 action:"press"，仍与录制生成的按键步骤相同
+        editor.select_step(2)
+        editor.field_vars["delay_ms"].set("30")
+        self.assertTrue(editor.apply_form())
+        self.assertEqual(editor.steps[2]["action"], "press")
+        self.assertEqual(editor.select_same_steps(), 2)
+        self.assertEqual(editor.selected_indices, [2, 3])
+
+        # 拖拽步骤：表单应用后补齐 button:"left"，仍匹配
+        editor.select_step(4)
+        editor.field_vars["delay_ms"].set("40")
+        self.assertTrue(editor.apply_form())
+        self.assertEqual(editor.steps[4]["button"], "left")
+        self.assertEqual(editor.select_same_steps(), 2)
+        self.assertEqual(editor.selected_indices, [4, 5])
+
     def test_clipboard_shortcuts(self):
         flow = make_flow(
             [
