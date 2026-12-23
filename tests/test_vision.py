@@ -348,6 +348,112 @@ class TestWaitForRegion(unittest.TestCase):
         self.assertGreaterEqual(outcome.elapsed_ms, 60.0)
 
 
+def make_conditions_step(**overrides):
+    first = model.make_wait_condition(
+        {"x": 10, "y": 10, "w": 50, "h": 50},
+        copy.deepcopy(UNIFORM_BASELINE),
+        "match",
+    )
+    second = model.make_wait_condition(
+        {"x": 100, "y": 100, "w": 40, "h": 40},
+        copy.deepcopy(UNIFORM_BASELINE),
+        "not_match",
+    )
+    step = model.make_wait_conditions_step([first, second])
+    step.update(overrides)
+    return step
+
+
+class TestWaitForConditions(unittest.TestCase):
+    def test_empty_conditions_raises(self):
+        for conditions in (None, [], "bad"):
+            step = {"type": "wait_conditions"}
+            if conditions is not None:
+                step["conditions"] = conditions
+            with self.assertRaises(ValueError):
+                vision.wait_for_conditions(step, threading.Event())
+
+    def test_all_conditions_must_satisfy_with_independent_streaks(self):
+        # 条件1 match stable=2；条件2 not_match stable=2（不匹配才算满足）
+        step = make_conditions_step(poll_ms=10, timeout_ms=1000)
+        step["conditions"][0]["stable_hits"] = 2
+        step["conditions"][1]["stable_hits"] = 2
+        c1 = [make_eval(True), make_eval(False), make_eval(True), make_eval(True)]
+        c2 = [make_eval(True), make_eval(False), make_eval(False), make_eval(False)]
+        events = []
+        for a, b in zip(c1, c2):
+            events.extend([a, b])
+        polls = []
+        with mock.patch("vision.evaluate_region", side_effect=events) as fake:
+            outcome = vision.wait_for_conditions(
+                step,
+                threading.Event(),
+                on_poll=lambda evals, elapsed, attempt: polls.append((evals, attempt)),
+            )
+        self.assertEqual(outcome.status, "matched")
+        self.assertEqual(outcome.attempts, 4)
+        self.assertEqual(len(outcome.last_evals), 2)
+        self.assertIs(outcome.last_evals[0], c1[3])
+        self.assertIs(outcome.last_evals[1], c2[3])
+        self.assertEqual(fake.call_count, 8)
+        self.assertEqual([item[1] for item in polls], [1, 2, 3, 4])
+        self.assertEqual([len(item[0]) for item in polls], [2, 2, 2, 2])
+        # 每个条件独立使用自己的容差与最低匹配比例
+        calls = fake.call_args_list
+        self.assertEqual(calls[0][0][0], step["conditions"][0]["region"])
+        self.assertEqual(calls[0][0][2], step["conditions"][0]["tolerance"])
+        self.assertEqual(calls[0][0][3], step["conditions"][0]["min_match_ratio"])
+        self.assertEqual(calls[1][0][0], step["conditions"][1]["region"])
+        self.assertEqual(calls[1][0][2], step["conditions"][1]["tolerance"])
+        self.assertEqual(calls[1][0][3], step["conditions"][1]["min_match_ratio"])
+
+    def test_timeout_and_last_evals(self):
+        step = make_conditions_step(poll_ms=10, timeout_ms=50)
+        step["conditions"][0]["stable_hits"] = 100
+        evals = [make_eval(True), make_eval(False)]
+        started = time.monotonic()
+        with mock.patch("vision.evaluate_region", side_effect=evals * 200):
+            outcome = vision.wait_for_conditions(step, threading.Event())
+        wall_ms = (time.monotonic() - started) * 1000.0
+        self.assertEqual(outcome.status, "timeout")
+        self.assertGreaterEqual(outcome.elapsed_ms, 50.0)
+        self.assertLess(wall_ms, 1000.0)
+        self.assertGreaterEqual(outcome.attempts, 2)
+        self.assertEqual(len(outcome.last_evals), 2)
+        self.assertIsNotNone(outcome.last_evals[0])
+        self.assertIsNotNone(outcome.last_evals[1])
+
+    def test_aborted_preset_returns_without_polling(self):
+        stop_event = threading.Event()
+        stop_event.set()
+        step = make_conditions_step(poll_ms=100, timeout_ms=5000)
+        with mock.patch("vision.evaluate_region") as fake:
+            outcome = vision.wait_for_conditions(step, stop_event)
+        self.assertEqual(outcome.status, "aborted")
+        self.assertEqual(outcome.attempts, 0)
+        self.assertEqual(outcome.last_evals, [None, None])
+        self.assertEqual(fake.call_count, 0)
+
+    def test_abort_during_wait_wakes_promptly(self):
+        stop_event = threading.Event()
+        step = make_conditions_step(poll_ms=1000, timeout_ms=5000)
+        step["conditions"][0]["stable_hits"] = 1
+        step["conditions"][1]["stable_hits"] = 1
+        evals = [make_eval(True), make_eval(True)]  # 条件2为not_match，不满足
+        timer = threading.Timer(0.08, stop_event.set)
+        started = time.monotonic()
+        timer.start()
+        try:
+            with mock.patch("vision.evaluate_region", side_effect=evals * 10):
+                outcome = vision.wait_for_conditions(step, stop_event)
+        finally:
+            timer.cancel()
+        wall_ms = (time.monotonic() - started) * 1000.0
+        self.assertEqual(outcome.status, "aborted")
+        self.assertEqual(outcome.attempts, 1)
+        self.assertLess(wall_ms, 600.0)
+
+
 class TestVisionRealScreen(unittest.TestCase):
     """在 Xvfb 真实 X11/Wine 屏幕上验证取色与等待区域。"""
 

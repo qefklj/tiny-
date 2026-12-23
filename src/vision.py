@@ -39,6 +39,14 @@ class WaitOutcome:
     last_eval: Optional[RegionEvaluation]
 
 
+@dataclass
+class MultiWaitOutcome:
+    status: str
+    elapsed_ms: float
+    attempts: int
+    last_evals: List[Optional[RegionEvaluation]]
+
+
 def grid_points(region: Dict[str, int]) -> List[Tuple[int, int]]:
     """按行优先返回区域内 5×5 网格各格中心点（桌面绝对坐标）。"""
     x = int(region["x"])
@@ -209,4 +217,59 @@ def wait_for_region(
         remaining = min(next_at - now, deadline - now)
         if remaining > 0:
             # 用 Event.wait 等待，stop_event 置位时可立即唤醒
+            stop_event.wait(remaining)
+
+
+def wait_for_conditions(
+    step: Dict,
+    stop_event,
+    on_poll: Optional[Callable[[List[RegionEvaluation], float, int], None]] = None,
+) -> MultiWaitOutcome:
+    """轮询多条件：所有条件各自连续满足 stable_hits 次才放行，超时或被中止。"""
+    conditions = step.get("conditions")
+    if not isinstance(conditions, list) or not conditions:
+        raise ValueError("多条件等待至少需要 1 个条件")
+    params = model.multi_wait_params(step)
+    poll_ms = float(params["poll_ms"])
+    timeout_ms = float(params["timeout_ms"])
+    cond_params = [model.condition_params(cond) for cond in conditions]
+    modes = [p["mode"] for p in cond_params]
+    stable_hits = [int(p["stable_hits"]) for p in cond_params]
+
+    start = time.monotonic()
+    deadline = start + timeout_ms / 1000.0
+    attempts = 0
+    streaks = [0] * len(conditions)
+    last_evals: List[Optional[RegionEvaluation]] = [None] * len(conditions)
+    while True:
+        if stop_event.is_set():
+            elapsed_ms = (time.monotonic() - start) * 1000.0
+            return MultiWaitOutcome("aborted", elapsed_ms, attempts, last_evals)
+        attempts += 1
+        evaluations = []
+        for condition, cond_param in zip(conditions, cond_params):
+            evaluation = evaluate_region(
+                condition["region"],
+                condition["baseline"],
+                cond_param["tolerance"],
+                cond_param["min_match_ratio"],
+            )
+            evaluations.append(evaluation)
+        elapsed_ms = (time.monotonic() - start) * 1000.0
+        last_evals = evaluations
+        if on_poll is not None:
+            on_poll(evaluations, elapsed_ms, attempts)
+        for index, evaluation in enumerate(evaluations):
+            if condition_satisfied(evaluation, modes[index]):
+                streaks[index] += 1
+            else:
+                streaks[index] = 0
+        if all(streaks[i] >= stable_hits[i] for i in range(len(conditions))):
+            return MultiWaitOutcome("matched", elapsed_ms, attempts, evaluations)
+        if elapsed_ms >= timeout_ms:
+            return MultiWaitOutcome("timeout", elapsed_ms, attempts, evaluations)
+        next_at = start + attempts * poll_ms / 1000.0
+        now = time.monotonic()
+        remaining = min(next_at - now, deadline - now)
+        if remaining > 0:
             stop_event.wait(remaining)

@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
-"""动作流回放：8 种步骤、倍速、循环、中止与日志。"""
+"""动作流回放：步骤执行、倍速、循环、中止、日志与动作流间跳转。"""
+import os
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Optional, Tuple
@@ -224,6 +225,39 @@ def _do_wait_region(step, stop_event):
     raise RuntimeError("未知的等待结果状态：%s" % (outcome.status,))
 
 
+def _do_wait_conditions(step, stop_event):
+    outcome = vision.wait_for_conditions(step, stop_event)
+    conditions = step.get("conditions") if isinstance(step.get("conditions"), list) else []
+    evaluations = outcome.last_evals or []
+    satisfied = 0
+    for index, condition in enumerate(conditions):
+        evaluation = evaluations[index] if index < len(evaluations) else None
+        if evaluation is None or not isinstance(condition, dict):
+            continue
+        try:
+            mode = model.condition_params(condition)["mode"]
+            if vision.condition_satisfied(evaluation, mode):
+                satisfied += 1
+        except Exception:
+            pass
+    extra = "满足 %d/%d 项 尝试 %d" % (satisfied, len(conditions), outcome.attempts)
+    if outcome.status == "matched":
+        return "OK", extra, ""
+    if outcome.status == "aborted":
+        return "ABORTED", "", ""
+    if outcome.status == "timeout":
+        on_timeout = model.multi_wait_params(step)["on_timeout"]
+        detail = "最后满足 %d/%d 项" % (satisfied, len(conditions))
+        if on_timeout == "continue":
+            return "TIMEOUT_CONTINUE", extra, ""
+        return "TIMEOUT", extra, detail
+    raise RuntimeError("未知的等待结果状态：%s" % (outcome.status,))
+
+
+def _do_stop_playback(step):
+    return "STOPPED", "终止回放", ""
+
+
 def _execute_step(step, step_type, stop_event, speed, screen_size):
     """执行单个步骤，返回 (result, extra, fail_detail)。result 见契约取值。"""
     if step_type == "mouse_move":
@@ -242,6 +276,10 @@ def _execute_step(step, step_type, stop_event, speed, screen_size):
         return _do_sleep(step, stop_event, speed)
     if step_type == "wait_region":
         return _do_wait_region(step, stop_event)
+    if step_type == "wait_conditions":
+        return _do_wait_conditions(step, stop_event)
+    if step_type == "stop_playback":
+        return _do_stop_playback(step)
     raise ValueError("未知的步骤类型：%s" % (step_type,))
 
 
@@ -252,99 +290,265 @@ def play_flow(
     on_step: Optional[Callable[[int, str, str, float, str], None]] = None,
     start_index: int = 0,
     on_loop: Optional[Callable[[int], None]] = None,
+    base_dir: Optional[str] = None,
 ) -> PlayResult:
-    """按动作流执行回放；可在任意线程调用，不直接操作 tkinter。"""
-    steps = flow.get("steps", []) or []
-    total_steps = len(steps)
-    settings = model.get_settings(flow)
-    speed = float(settings["speed"])
-    loops = int(settings["loops"])
-    loop_interval_ms = float(settings["loop_interval_ms"])
-    screen_size = winapi.get_screen_size()
+    """按动作流执行回放；可在任意线程调用，不直接操作 tkinter。
+
+    使用显式帧栈而非递归：多条件等待的 call_flow 可反复/嵌套跳转到其他动作流，
+    不限制跳转次数与深度，直到正常结束或被 stop_playback/停止事件终止。
+    """
     started = time.monotonic()
-    executed_loops = 0
-    first_index = max(0, int(start_index))
+    screen_size = winapi.get_screen_size()
+    root_flow = flow if isinstance(flow, dict) else {}
+    root_total_steps = len(root_flow.get("steps", []) or [])
+
+    def make_frame(frame_flow, first_index, frame_base_dir, notify_step, on_loop_cb):
+        frame_settings = model.get_settings(frame_flow)
+        frame_steps = frame_flow.get("steps", []) or []
+        first = max(0, int(first_index))
+        return {
+            "flow": frame_flow,
+            "steps": frame_steps,
+            "total_steps": len(frame_steps),
+            "speed": float(frame_settings["speed"]),
+            "loops": int(frame_settings["loops"]),
+            "loop_interval_ms": float(frame_settings["loop_interval_ms"]),
+            "base_dir": frame_base_dir,
+            "first_index": first,
+            "index": first,
+            "executed_loops": 0,
+            "notify_step": notify_step,
+            "on_loop": on_loop_cb,
+            "pending": None,
+        }
+
+    root_frame = make_frame(root_flow, start_index, base_dir, on_step, on_loop)
+    frames = [root_frame]
 
     def elapsed_since_start() -> float:
         return (time.monotonic() - started) * 1000.0
 
-    def aborted_result() -> PlayResult:
+    def root_result(status: str, error=None, failed_step=None) -> PlayResult:
         return PlayResult(
-            status="aborted",
-            executed_loops=executed_loops,
-            total_steps=total_steps,
+            status=status,
+            executed_loops=root_frame["executed_loops"],
+            total_steps=root_total_steps,
+            error=error,
+            failed_step=failed_step,
             elapsed_ms=elapsed_since_start(),
         )
 
-    while loops == 0 or executed_loops < loops:
-        if stop_event.is_set():
-            return aborted_result()
-        for index in range(first_index, total_steps):
-            step = steps[index]
-            step_type = str(step.get("type", ""))
-            if stop_event.is_set():
-                return aborted_result()
-            if not model.is_enabled(step):
-                # 禁用步骤不等待 delay，也不执行任何输入
-                _notify(logger, on_step, index, step_type, 0.0, "SKIP", "")
+    def notify_frame(frame, index, step_type, elapsed_ms, result, extra):
+        _notify(logger, frame["notify_step"], index, step_type, elapsed_ms, result, extra)
+
+    def log_info(message):
+        if logger is None:
+            return
+        try:
+            logger.info(message)
+        except Exception:
+            pass
+
+    def unwind_error(error: str, failed_step: int) -> PlayResult:
+        # 当前帧的失败步骤已通知；向上把每个等待子流程的父步骤记 ERROR 并逐层包装错误
+        cur_error = error
+        cur_failed = failed_step
+        for ancestor in reversed(frames[:-1]):
+            pending = ancestor.get("pending")
+            if not pending:
                 continue
-            step_start = time.monotonic()
-            delay_ms = model.get_delay_ms(step)
-            if delay_ms > 0 and stop_event.wait(delay_ms / speed / 1000.0):
-                elapsed_ms = (time.monotonic() - step_start) * 1000.0
-                _notify(logger, on_step, index, step_type, elapsed_ms, "ABORTED", "")
-                return aborted_result()
-            if stop_event.is_set():
-                elapsed_ms = (time.monotonic() - step_start) * 1000.0
-                _notify(logger, on_step, index, step_type, elapsed_ms, "ABORTED", "")
-                return aborted_result()
-            try:
-                result, extra, fail_detail = _execute_step(
-                    step, step_type, stop_event, speed, screen_size
-                )
-            except Exception as exc:
-                elapsed_ms = (time.monotonic() - step_start) * 1000.0
-                message = str(exc)
-                _notify(logger, on_step, index, step_type, elapsed_ms, "ERROR", message)
-                return PlayResult(
-                    status="failed",
-                    executed_loops=executed_loops,
-                    total_steps=total_steps,
-                    error="第 %d 步（%s）执行失败：%s"
-                    % (index + 1, display.step_type_label(step_type), message),
-                    failed_step=index,
-                    elapsed_ms=elapsed_since_start(),
-                )
+            ancestor["pending"] = None
+            elapsed = (time.monotonic() - pending["step_start"]) * 1000.0
+            notify_frame(
+                ancestor,
+                pending["index"],
+                pending["step_type"],
+                elapsed,
+                "ERROR",
+                "调用动作流失败：%s" % cur_error,
+            )
+            cur_error = "第 %d 步（%s）调用动作流失败：%s" % (
+                pending["index"] + 1,
+                display.step_type_label(pending["step_type"]),
+                cur_error,
+            )
+            cur_failed = pending["index"]
+        return root_result("failed", error=cur_error, failed_step=cur_failed)
+
+    def unwind_abort() -> PlayResult:
+        for ancestor in reversed(frames):
+            pending = ancestor.get("pending")
+            if not pending:
+                continue
+            ancestor["pending"] = None
+            elapsed = (time.monotonic() - pending["step_start"]) * 1000.0
+            notify_frame(
+                ancestor,
+                pending["index"],
+                pending["step_type"],
+                elapsed,
+                "ABORTED",
+                "",
+            )
+        return root_result("aborted")
+
+    def unwind_stop() -> PlayResult:
+        for ancestor in reversed(frames):
+            pending = ancestor.get("pending")
+            if not pending:
+                continue
+            ancestor["pending"] = None
+            elapsed = (time.monotonic() - pending["step_start"]) * 1000.0
+            notify_frame(
+                ancestor,
+                pending["index"],
+                pending["step_type"],
+                elapsed,
+                "STOPPED",
+                "子动作流终止回放",
+            )
+        return root_result("stopped")
+
+    while frames:
+        frame = frames[-1]
+        steps = frame["steps"]
+        total_steps = frame["total_steps"]
+        if stop_event.is_set():
+            return unwind_abort()
+        if frame["index"] >= total_steps:
+            frame["executed_loops"] += 1
+            if frame["on_loop"] is not None:
+                # 轮次回调只用于界面进度，异常不能影响回放
+                try:
+                    frame["on_loop"](frame["executed_loops"])
+                except Exception:
+                    pass
+            if frame["loops"] != 0 and frame["executed_loops"] >= frame["loops"]:
+                finished = frames.pop()
+                if not frames:
+                    return root_result("completed")
+                parent = frames[-1]
+                pending = parent.get("pending")
+                if pending is not None:
+                    parent["pending"] = None
+                    elapsed = (time.monotonic() - pending["step_start"]) * 1000.0
+                    log_info(
+                        "子动作流结束：%s（状态=completed，轮数=%d）"
+                        % (pending["resolved"], finished["executed_loops"])
+                    )
+                    extra = pending["extra"]
+                    child_summary = "已调用动作流 %s（%d 轮）" % (
+                        pending["target_label"],
+                        finished["executed_loops"],
+                    )
+                    extra = (extra + " " + child_summary).strip() if extra else child_summary
+                    notify_frame(
+                        parent,
+                        pending["index"],
+                        pending["step_type"],
+                        elapsed,
+                        "OK",
+                        extra,
+                    )
+                continue
+            interval_s = max(0.0, frame["loop_interval_ms"]) / frame["speed"] / 1000.0
+            if stop_event.wait(interval_s):
+                return unwind_abort()
+            frame["index"] = frame["first_index"]
+            continue
+
+        index = frame["index"]
+        step = steps[index]
+        step_type = str(step.get("type", ""))
+        if not model.is_enabled(step):
+            # 禁用步骤不等待 delay，也不执行任何输入
+            notify_frame(frame, index, step_type, 0.0, "SKIP", "")
+            frame["index"] = index + 1
+            continue
+        step_start = time.monotonic()
+        delay_ms = model.get_delay_ms(step)
+        if delay_ms > 0 and stop_event.wait(delay_ms / frame["speed"] / 1000.0):
             elapsed_ms = (time.monotonic() - step_start) * 1000.0
-            _notify(logger, on_step, index, step_type, elapsed_ms, result, extra)
-            if result == "ABORTED":
-                return aborted_result()
-            if result == "TIMEOUT":
-                return PlayResult(
-                    status="failed",
-                    executed_loops=executed_loops,
-                    total_steps=total_steps,
-                    error="第 %d 步（%s）超时（%s）"
-                    % (index + 1, display.step_type_label(step_type), fail_detail),
-                    failed_step=index,
-                    elapsed_ms=elapsed_since_start(),
+            notify_frame(frame, index, step_type, elapsed_ms, "ABORTED", "")
+            return unwind_abort()
+        if stop_event.is_set():
+            elapsed_ms = (time.monotonic() - step_start) * 1000.0
+            notify_frame(frame, index, step_type, elapsed_ms, "ABORTED", "")
+            return unwind_abort()
+        try:
+            result, extra, fail_detail = _execute_step(
+                step, step_type, stop_event, frame["speed"], screen_size
+            )
+        except Exception as exc:
+            elapsed_ms = (time.monotonic() - step_start) * 1000.0
+            message = str(exc)
+            notify_frame(frame, index, step_type, elapsed_ms, "ERROR", message)
+            error = "第 %d 步（%s）执行失败：%s" % (
+                index + 1,
+                display.step_type_label(step_type),
+                message,
+            )
+            return unwind_error(error, index)
+        elapsed_ms = (time.monotonic() - step_start) * 1000.0
+        if step_type == "wait_conditions" and result == "OK":
+            action = model.multi_wait_params(step)
+            if action["on_match"] == "call_flow":
+                target_text = action["target_flow"]
+                if isinstance(target_text, str):
+                    target_text = target_text.strip()
+                else:
+                    target_text = ""
+                if not target_text:
+                    message = "调用动作流失败：未填写动作流路径"
+                    notify_frame(frame, index, step_type, elapsed_ms, "ERROR", message)
+                    error = "第 %d 步（%s）调用动作流失败：未填写动作流路径" % (
+                        index + 1,
+                        display.step_type_label(step_type),
+                    )
+                    return unwind_error(error, index)
+                resolved = target_text
+                if not os.path.isabs(resolved):
+                    frame_base_dir = frame.get("base_dir")
+                    if frame_base_dir:
+                        resolved = os.path.join(frame_base_dir, resolved)
+                resolved = os.path.abspath(resolved)
+                try:
+                    target_flow = model.load_flow(resolved)
+                except Exception as exc:
+                    message = "调用动作流失败：%s" % exc
+                    notify_frame(frame, index, step_type, elapsed_ms, "ERROR", message)
+                    error = "第 %d 步（%s）调用动作流失败：%s" % (
+                        index + 1,
+                        display.step_type_label(step_type),
+                        exc,
+                    )
+                    return unwind_error(error, index)
+                log_info("开始调用动作流：%s" % resolved)
+                frame["pending"] = {
+                    "index": index,
+                    "step_type": step_type,
+                    "step_start": step_start,
+                    "extra": extra,
+                    "target_label": os.path.basename(resolved) or resolved,
+                    "resolved": resolved,
+                }
+                frame["index"] = index + 1
+                frames.append(
+                    make_frame(target_flow, 0, os.path.dirname(resolved), None, None)
                 )
-            # OK / SKIP / TIMEOUT_CONTINUE 继续下一步
-        executed_loops += 1
-        if on_loop is not None:
-            # 轮次回调只用于界面进度，异常不能影响回放
-            try:
-                on_loop(executed_loops)
-            except Exception:
-                pass
-        if loops != 0 and executed_loops >= loops:
-            break
-        interval_s = max(0.0, loop_interval_ms) / speed / 1000.0
-        if stop_event.wait(interval_s):
-            return aborted_result()
-    return PlayResult(
-        status="completed",
-        executed_loops=executed_loops,
-        total_steps=total_steps,
-        elapsed_ms=elapsed_since_start(),
-    )
+                continue
+        notify_frame(frame, index, step_type, elapsed_ms, result, extra)
+        frame["index"] = index + 1
+        if result == "ABORTED":
+            return unwind_abort()
+        if result == "STOPPED":
+            return unwind_stop()
+        if result == "TIMEOUT":
+            error = "第 %d 步（%s）超时（%s）" % (
+                index + 1,
+                display.step_type_label(step_type),
+                fail_detail,
+            )
+            return unwind_error(error, index)
+        # OK / SKIP / TIMEOUT_CONTINUE 继续下一步
+    return root_result("completed")

@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """ui.py 编辑窗口（EditorWindow）与 pick_region 的测试（Wine + Xvfb）。"""
 import copy
+import json
 import os
 import re
 import shutil
@@ -22,6 +23,7 @@ import model  # noqa: E402
 import display  # noqa: E402
 import player  # noqa: E402
 import ui  # noqa: E402
+import vision  # noqa: E402
 import winapi  # noqa: E402
 
 
@@ -109,7 +111,18 @@ class EditorTestBase(unittest.TestCase):
         self.assertEqual(editor.new_type_var.get(), "点击")
         self.assertEqual(
             tuple(editor.new_type_combo.cget("values")),
-            ("鼠标移动", "点击", "拖拽", "滚轮", "按键", "输入文本", "固定等待", "等待区域"),
+            (
+                "鼠标移动",
+                "点击",
+                "拖拽",
+                "滚轮",
+                "按键",
+                "输入文本",
+                "固定等待",
+                "等待区域",
+                "多条件等待",
+                "终止回放",
+            ),
         )
         self.assertIsNotNone(app.flow)
         self.assertEqual(app.flow["steps"], [])
@@ -120,6 +133,9 @@ class EditorTestBase(unittest.TestCase):
         editor.cancel()
         app.root.update()
         self.assertIsNone(app.editor)
+        # 打开前无动作流：取消后恢复为无动作流
+        self.assertIsNone(app.flow)
+        self.assertIsNone(app.flow_path)
 
         flow = make_flow(
             [
@@ -251,6 +267,7 @@ class EditorTestBase(unittest.TestCase):
                     "type": "wait_region",
                     "region": {"x": 0, "y": 0, "w": 40, "h": 40},
                     "mode": "match",
+                    "baseline": [["#2F6FEB"] * 5 for _ in range(5)],
                     "tolerance": 12,
                     "min_match_ratio": 0.9,
                 },
@@ -858,6 +875,18 @@ class EditorTestBase(unittest.TestCase):
             editor.add_step("wait_region")
         self.assertEqual(editor.steps[editor.selected_index]["delay_ms"], 50)
         self.assertEqual(editor.field_vars["delay_ms"].get(), "50")
+        with mock.patch(
+            "ui.pick_region",
+            return_value=({"x": 30, "y": 40, "w": 40, "h": 40}, baseline),
+        ):
+            editor.add_step("wait_conditions")
+        self.assertEqual(editor.steps[editor.selected_index]["type"], "wait_conditions")
+        self.assertEqual(editor.steps[editor.selected_index]["delay_ms"], 50)
+        self.assertEqual(editor.field_vars["delay_ms"].get(), "50")
+        editor.add_step("stop_playback")
+        self.assertEqual(editor.steps[editor.selected_index]["type"], "stop_playback")
+        self.assertEqual(editor.steps[editor.selected_index]["delay_ms"], 50)
+        self.assertEqual(editor.field_vars["delay_ms"].get(), "50")
 
     def test_modifiers_form_roundtrip(self):
         flow = make_flow(
@@ -1167,10 +1196,19 @@ class EditorTestBase(unittest.TestCase):
         editor.select_step(1)
         self.assertEqual(editor._on_copy_key(), "break")
         self.assertEqual(len(editor._clipboard_steps), 1)
+        expected_click = {
+            "type": "click",
+            "x": 1,
+            "y": 2,
+            "delay_ms": 50,
+            "button": "left",
+            "count": 1,
+        }
+        self.assertEqual(editor.steps[1], expected_click)
         editor.select_step(2)
         self.assertEqual(editor._on_paste_key(), "break")
         self.assertEqual(len(editor.steps), 4)
-        self.assertEqual(editor.steps[3], {"type": "click", "x": 1, "y": 2, "delay_ms": 50})
+        self.assertEqual(editor.steps[3], expected_click)
         self.assertIsNot(editor.steps[3], editor.steps[1])
         self.assertEqual(editor.selected_index, 3)
 
@@ -1178,7 +1216,7 @@ class EditorTestBase(unittest.TestCase):
         editor.select_step(0)
         editor._on_paste_key()
         self.assertEqual(len(editor.steps), 5)
-        self.assertEqual(editor.steps[1], {"type": "click", "x": 1, "y": 2, "delay_ms": 50})
+        self.assertEqual(editor.steps[1], expected_click)
         self.assertEqual(editor.selected_index, 1)
 
         # Ctrl+D 原地复制
@@ -1424,6 +1462,409 @@ class EditorTestBase(unittest.TestCase):
         self.assertEqual(app.root.state(), "normal")
 
 
+class TestEditorV05(unittest.TestCase):
+    """v0.5：编辑自动保存/落盘/备份、多条件等待、终止回放与模态恢复。"""
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp(prefix="macro_ui_editor_v05_")
+        self.config_path = os.path.join(self.temp_dir, "macro.ini")
+        self.log_path = os.path.join(self.temp_dir, "macro.log")
+        model.save_config({}, self.config_path)
+        config = model.load_config(self.config_path)
+        config["playback"]["countdown_ms"] = "0"
+        model.save_config(config, self.config_path)
+        winapi.set_dpi_aware()
+        self.app = ui.MacroApp(
+            config_path=self.config_path,
+            log_path=self.log_path,
+            start_hotkeys=False,
+        )
+        self.app.root.update()
+        self.baseline = [["#2F6FEB"] * 5 for _ in range(5)]
+
+    def tearDown(self):
+        try:
+            self.app.close()
+        except Exception:
+            pass
+        time.sleep(0.05)
+        shutil.rmtree(self.temp_dir, ignore_errors=True)
+
+    def open_with_flow(self, flow, flow_path=None):
+        self.app.flow = copy.deepcopy(flow)
+        self.app.flow_path = flow_path
+        editor = self.app.open_editor()
+        self.assertIsNotNone(editor)
+        self.app.root.update()
+        return editor
+
+    @staticmethod
+    def row_values(editor, index):
+        return tuple(editor.tree.item(str(index), "values"))
+
+    def row_summary(self, editor, index):
+        return self.row_values(editor, index)[2]
+
+    def test_auto_save_on_switch_and_invalid_rollback(self):
+        flow = make_flow(
+            [
+                {"type": "sleep", "ms": 100},
+                {"type": "click", "x": 10, "y": 20},
+            ]
+        )
+        editor = self.open_with_flow(flow)
+        editor.select_step(0)
+        editor.field_vars["ms"].set("321")
+        # 点击其他动作 = 保存当前动作
+        editor.tree.selection_set("1")
+        editor.tree.focus("1")
+        self.app.root.update()
+        self.assertEqual(editor.selected_index, 1)
+        self.assertEqual(editor.steps[0]["ms"], 321)
+        self.assertEqual(self.row_summary(editor, 0), "固定等待 321 毫秒")
+
+        # 表单非法：切换被拦下，弹“字段错误”，保留原选中与已填内容
+        editor.select_step(0)
+        editor.field_vars["ms"].set("abc")
+        with mock.patch("ui.messagebox.showerror") as showerror:
+            editor.tree.selection_set("1")
+            editor.tree.focus("1")
+            self.app.root.update()
+            showerror.assert_called_once()
+            self.assertEqual(showerror.call_args[0][0], "字段错误")
+        self.assertEqual(editor.selected_index, 0)
+        self.assertEqual(tuple(editor.tree.selection()), ("0",))
+        self.assertEqual(editor.field_vars["ms"].get(), "abc")
+        self.assertEqual(editor.steps[0]["ms"], 321)
+
+        # 修正后切换，自动保存成功
+        editor.field_vars["ms"].set("456")
+        editor.select_step(1)
+        self.assertEqual(editor.selected_index, 1)
+        self.assertEqual(editor.steps[0]["ms"], 456)
+
+        # 取消恢复编辑前备份（包含自动保存过的修改）
+        editor.cancel()
+        self.app.root.update()
+        self.assertIsNone(self.app.editor)
+        self.assertEqual(self.app.flow["steps"][0]["ms"], 100)
+        self.assertIsNone(self.app.flow_path)
+        self.assertIn("已取消编辑", self.app.status_var.get())
+
+    def test_auto_save_before_operations_and_invalid_blocks(self):
+        flow = make_flow(
+            [
+                {"type": "sleep", "ms": 10},
+                {"type": "sleep", "ms": 20},
+            ]
+        )
+        editor = self.open_with_flow(flow)
+        editor.select_step(0)
+        editor.field_vars["ms"].set("77")
+        editor.toggle_enabled()
+        self.assertEqual(editor.steps[0]["ms"], 77)
+        self.assertFalse(model.is_enabled(editor.steps[0]))
+        self.assertEqual(editor.selected_index, 0)
+
+        editor.field_vars["ms"].set("bad")
+        with mock.patch("ui.messagebox.showerror") as showerror:
+            editor.delete_selected()
+            showerror.assert_called_once()
+            self.assertEqual(showerror.call_args[0][0], "字段错误")
+        self.assertEqual(len(editor.steps), 2)
+        self.assertEqual(editor.selected_index, 0)
+        self.assertEqual(editor.field_vars["ms"].get(), "bad")
+        self.assertEqual(editor.steps[0]["ms"], 77)
+
+        editor.field_vars["ms"].set("88")
+        editor.batch_delay_var.set("123")
+        self.assertTrue(editor.apply_batch_delay())
+        self.assertEqual(editor.steps[0]["ms"], 88)
+        self.assertEqual(editor.steps[0]["delay_ms"], 123)
+
+    def test_confirm_persists_existing_flow_path(self):
+        app = self.app
+        flow = make_flow([{"type": "sleep", "ms": 10}])
+        flow_path = os.path.join(self.temp_dir, "flow.macro.json")
+        model.save_flow(flow_path, flow)
+        editor = self.open_with_flow(flow, flow_path=flow_path)
+        editor.select_step(0)
+        editor.field_vars["ms"].set("250")
+        editor.confirm()
+        app.root.update()
+        self.assertIsNone(app.editor)
+        self.assertEqual(app.flow["steps"][0]["ms"], 250)
+        with open(flow_path, "r", encoding="utf-8") as handle:
+            saved = json.load(handle)
+        self.assertEqual(saved["steps"][0]["ms"], 250)
+        self.assertEqual(model.validate_flow(saved), [])
+        self.assertIn("编辑已应用并已保存", app.status_var.get())
+
+    def test_confirm_save_failure_keeps_window_and_backup(self):
+        app = self.app
+        flow = make_flow([{"type": "sleep", "ms": 10}])
+        flow_path = os.path.join(self.temp_dir, "flow.macro.json")
+        model.save_flow(flow_path, flow)
+        editor = self.open_with_flow(flow, flow_path=flow_path)
+        editor.select_step(0)
+        editor.field_vars["ms"].set("250")
+        with open(flow_path, "rb") as handle:
+            original = handle.read()
+        with mock.patch(
+            "ui.model.save_flow", side_effect=OSError("磁盘只读")
+        ), mock.patch("ui.messagebox.showerror") as showerror:
+            editor.confirm()
+            app.root.update()
+            showerror.assert_called_once()
+            self.assertEqual(showerror.call_args[0][0], "保存失败")
+        self.assertIs(app.editor, editor)
+        self.assertIsNotNone(app._editor_backup)
+        self.assertEqual(app.flow["steps"][0]["ms"], 10)
+        self.assertEqual(app.flow_path, flow_path)
+        with open(flow_path, "rb") as handle:
+            self.assertEqual(handle.read(), original)
+        # 取消仍能恢复备份
+        editor.cancel()
+        app.root.update()
+        self.assertIsNone(app.editor)
+        self.assertEqual(app.flow["steps"][0]["ms"], 10)
+        self.assertEqual(app.flow_path, flow_path)
+
+    def test_wait_conditions_form_and_apply(self):
+        editor = self.open_with_flow(make_flow([]))
+        region_a = {"x": 10, "y": 20, "w": 40, "h": 30}
+        region_b = {"x": 100, "y": 120, "w": 50, "h": 60}
+        with mock.patch(
+            "ui.pick_region", return_value=(region_a, self.baseline)
+        ) as pick:
+            editor.new_type_var.set("多条件等待")
+            editor.add_step()
+        self.assertEqual(pick.call_count, 1)
+        self.assertEqual(len(editor.steps), 1)
+        step = editor.steps[0]
+        self.assertEqual(step["type"], "wait_conditions")
+        self.assertEqual(step["delay_ms"], 50)
+        self.assertEqual(len(step["conditions"]), 1)
+        self.assertEqual(step["conditions"][0]["region"], region_a)
+        self.assertEqual(editor.selected_index, 0)
+        self.assertIsNotNone(editor.conditions_tree)
+        self.assertEqual(len(editor.conditions_tree.get_children()), 1)
+        self.assertIn("多条件等待 1 项", self.row_summary(editor, 0))
+        self.assertIn("继续本工作流", self.row_summary(editor, 0))
+        self.assertIn("cond_x", editor.field_vars)
+        self.assertEqual(editor.field_vars["cond_x"].get(), "10")
+        self.assertIn("cond_y", editor.field_vars)
+
+        # 修改第一个条件参数，再添加第二个条件
+        editor.field_vars["cond_tolerance"].set("20")
+        editor.field_vars["cond_min_match_ratio"].set("0.8")
+        editor.field_vars["cond_stable_hits"].set("3")
+        editor.field_vars["cond_mode"].set("等待消失")
+        with mock.patch(
+            "ui.pick_region", return_value=(region_b, self.baseline)
+        ) as pick2:
+            editor._add_condition()
+        self.assertEqual(pick2.call_count, 1)
+        self.assertEqual(len(editor._conditions), 2)
+        self.assertEqual(editor._condition_index, 1)
+        self.assertEqual(len(editor.conditions_tree.get_children()), 2)
+        self.assertEqual(editor._conditions[0]["mode"], "not_match")
+        self.assertEqual(editor._conditions[0]["tolerance"], 20)
+        self.assertEqual(editor._conditions[0]["min_match_ratio"], 0.8)
+        self.assertEqual(editor._conditions[0]["stable_hits"], 3)
+        self.assertEqual(editor._conditions[1]["region"], region_b)
+
+        # 上移第二个条件 → 顺序 [B, A]，当前选中第 1 项
+        editor._move_condition(-1)
+        self.assertEqual(editor._condition_index, 0)
+        self.assertEqual(editor._conditions[0]["region"], region_b)
+        self.assertEqual(editor._conditions[1]["region"], region_a)
+
+        # 重新拾取所选条件
+        new_region = {"x": 200, "y": 210, "w": 45, "h": 55}
+        with mock.patch(
+            "ui.pick_region", return_value=(new_region, self.baseline)
+        ) as pick3:
+            editor._repick_condition()
+        self.assertEqual(pick3.call_count, 1)
+        self.assertEqual(editor._conditions[0]["region"], new_region)
+
+        # 删除所选条件，保留原来的条件 A
+        editor._delete_condition()
+        self.assertEqual(len(editor._conditions), 1)
+        self.assertEqual(editor._condition_index, 0)
+        self.assertEqual(editor._conditions[0]["region"], region_a)
+
+        # 满足后调用其他动作流，选择目标文件
+        target_path = os.path.join(self.temp_dir, "target.macro.json")
+        model.save_flow(target_path, make_flow([{"type": "sleep", "ms": 1}]))
+        self.assertEqual(str(editor._target_flow_entry["state"]), "disabled")
+        editor.field_vars["on_match"].set("调用其他动作流")
+        editor._update_target_flow_state()
+        self.assertEqual(str(editor._target_flow_entry["state"]), "normal")
+        with mock.patch(
+            "ui.filedialog.askopenfilename", return_value=target_path
+        ) as ask:
+            editor._choose_target_flow()
+        self.assertEqual(ask.call_count, 1)
+        self.assertEqual(editor.field_vars["target_flow"].get(), target_path)
+        self.assertEqual(editor.field_vars["on_match"].get(), "调用其他动作流")
+        editor.field_vars["poll_ms"].set("50")
+        editor.field_vars["timeout_ms"].set("2000")
+        editor.field_vars["on_timeout"].set("超时后继续")
+        self.assertTrue(editor.apply_form())
+
+        saved = editor.steps[0]
+        self.assertEqual(len(saved["conditions"]), 1)
+        saved_cond = saved["conditions"][0]
+        self.assertEqual(saved_cond["region"], region_a)
+        self.assertEqual(saved_cond["mode"], "not_match")
+        self.assertEqual(saved_cond["tolerance"], 20)
+        self.assertEqual(saved_cond["min_match_ratio"], 0.8)
+        self.assertEqual(saved_cond["stable_hits"], 3)
+        self.assertEqual(saved["on_match"], "call_flow")
+        self.assertEqual(saved["target_flow"], target_path)
+        self.assertEqual(saved["poll_ms"], 50)
+        self.assertEqual(saved["timeout_ms"], 2000)
+        self.assertEqual(saved["on_timeout"], "continue")
+        self.assertEqual(model.validate_step(saved, 0), [])
+        self.assertIn("调用动作流 %s" % target_path, self.row_summary(editor, 0))
+
+        # 条件表单校验失败时不改原步骤
+        before = copy.deepcopy(editor.steps[0])
+        editor.field_vars["cond_x"].set("bad")
+        with mock.patch("ui.messagebox.showerror") as showerror:
+            self.assertFalse(editor.apply_form())
+            showerror.assert_called_once()
+        self.assertEqual(editor.steps[0], before)
+
+    def test_wait_conditions_test_button(self):
+        editor = self.open_with_flow(make_flow([]))
+        cond1 = model.make_wait_condition(
+            {"x": 10, "y": 20, "w": 40, "h": 40}, self.baseline, "match"
+        )
+        cond2 = model.make_wait_condition(
+            {"x": 100, "y": 120, "w": 40, "h": 40}, self.baseline, "not_match"
+        )
+        step = model.make_wait_conditions_step([cond1, cond2], "continue", "")
+        step["poll_ms"] = 50
+        editor.steps[:] = [step]
+        editor.flow["steps"] = editor.steps
+        editor.refresh_list(select_index=0)
+        editor.select_step(0)
+
+        def fake_eval(region, baseline, tolerance, min_match_ratio):
+            if region["x"] == 10:
+                return vision.RegionEvaluation(
+                    hit_count=25,
+                    total=25,
+                    ratio=1.0,
+                    hits=[True] * 25,
+                    matches_baseline=True,
+                    invalid_count=0,
+                    all_invalid=False,
+                )
+            return vision.RegionEvaluation(
+                hit_count=5,
+                total=25,
+                ratio=0.2,
+                hits=[False] * 25,
+                matches_baseline=False,
+                invalid_count=0,
+                all_invalid=False,
+            )
+
+        with mock.patch("ui.vision.evaluate_region", side_effect=fake_eval) as fake:
+            editor.start_or_stop_test()
+            pump(self.app.root, 0.25)
+            result = editor.test_result_var.get()
+            self.assertIn("条件 1：匹配 25/25 = 100.0%（匹配基准）", result)
+            self.assertIn("条件 2：匹配 5/25 = 20.0%（不匹配基准）", result)
+            self.assertEqual(
+                editor.test_canvas.itemcget(editor._test_cells[0], "fill").lower(),
+                "#3cb371",
+            )
+            # 选中第二个条件后，网格绘制所选条件的命中情况
+            editor.conditions_tree.selection_set("1")
+            editor.conditions_tree.focus("1")
+            editor._on_condition_select()
+            pump(self.app.root, 0.2)
+            self.assertEqual(
+                editor.test_canvas.itemcget(editor._test_cells[0], "fill").lower(),
+                "#dc143c",
+            )
+            editor.start_or_stop_test()
+        self.assertEqual(editor.test_button.cget("text"), "测试")
+        self.assertGreaterEqual(fake.call_count, 2)
+
+    def test_add_stop_playback_step(self):
+        editor = self.open_with_flow(make_flow([]))
+        editor.new_type_var.set("终止回放")
+        editor.add_step()
+        self.assertEqual(len(editor.steps), 1)
+        step = editor.steps[0]
+        self.assertEqual(step["type"], "stop_playback")
+        self.assertEqual(step["delay_ms"], 50)
+        self.assertEqual(editor.selected_index, 0)
+        self.assertEqual(editor.header_var.get(), "第 1 步：终止回放")
+        self.assertEqual(self.row_summary(editor, 0), "终止回放")
+        editor.field_vars["comment"].set("结束")
+        self.assertTrue(editor.apply_form())
+        self.assertEqual(editor.steps[0]["comment"], "结束")
+        self.assertIn("备注：结束", self.row_summary(editor, 0))
+        self.assertEqual(model.validate_step(editor.steps[0], 0), [])
+
+    def test_modal_editor_hidden_releases_grab_and_restores(self):
+        app = self.app
+        editor = self.open_with_flow(make_flow([{"type": "sleep", "ms": 10}]))
+        self.assertEqual(str(editor.grab_current()), str(editor))
+        editor.withdraw()
+        app.root.update()
+        self.assertIsNone(app.root.grab_current())
+        editor.deiconify()
+        app.root.update()
+        self.assertEqual(str(editor.grab_current()), str(editor))
+        # 再次隐藏后通过主窗口焦点恢复活动模态子窗口
+        editor.withdraw()
+        app.root.update()
+        app._on_root_focus()
+        reached = pump(
+            app.root,
+            timeout=1.0,
+            predicate=lambda: editor.state() == "normal",
+        )
+        self.assertTrue(reached, "主窗口获得焦点后未恢复编辑窗口")
+        app.root.update()
+        self.assertEqual(str(editor.grab_current()), str(editor))
+        editor.cancel()
+        app.root.update()
+        self.assertIsNone(app.editor)
+
+    def test_open_editor_reuses_restores_and_cleans_stale_reference(self):
+        app = self.app
+        app.flow = make_flow([{"type": "sleep", "ms": 10}])
+        editor = app.open_editor()
+        app.root.update()
+        editor.withdraw()
+        app.root.update()
+        again = app.open_editor()
+        self.assertIs(again, editor)
+        app.root.update()
+        self.assertEqual(editor.state(), "normal")
+        self.assertEqual(str(editor.grab_current()), str(editor))
+
+        editor.destroy()
+        app.root.update()
+        self.assertIs(app.editor, editor)
+        reopened = app.open_editor()
+        self.assertIsNotNone(reopened)
+        self.assertIsNot(reopened, editor)
+        self.assertIs(app.editor, reopened)
+        reopened.cancel()
+        app.root.update()
+        self.assertIsNone(app.editor)
+
+
 class TestPickRegion(unittest.TestCase):
     def setUp(self):
         winapi.set_dpi_aware()
@@ -1451,6 +1892,10 @@ class TestPickRegion(unittest.TestCase):
             root.overrideredirect(True)
             root.geometry("300x200+300+250")
             root.configure(bg="#2F6FEB")
+            try:
+                root.attributes("-topmost", True)
+            except Exception:
+                pass
             root.update()
             time.sleep(0.3)
             root.update()

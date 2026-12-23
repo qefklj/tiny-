@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 """player.py 的集成测试：真实 Tk 测试窗口 + 工作线程回放。"""
+import copy
 import os
+import shutil
 import sys
 import tempfile
 import threading
@@ -1092,6 +1094,481 @@ class TestErrorsAndDefaults(unittest.TestCase):
             self.assertLessEqual(result.elapsed_ms, 600.0)
         finally:
             root.destroy()
+
+
+class TestWaitConditionsAndCallFlow(unittest.TestCase):
+    UNIFORM_BASELINE = [["#2F6FEB"] * 5 for _ in range(5)]
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="macro_player_test_")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    @staticmethod
+    def make_region_eval(matches):
+        hit_count = 25 if matches else 0
+        return vision.RegionEvaluation(
+            hit_count=hit_count,
+            total=25,
+            ratio=hit_count / 25.0,
+            hits=[bool(matches)] * 25,
+            matches_baseline=bool(matches),
+            invalid_count=0,
+            all_invalid=False,
+        )
+
+    def make_conditions_step(
+        self, target_flow="", on_match="call_flow", on_timeout="continue"
+    ):
+        region = {"x": 10, "y": 10, "w": 50, "h": 50}
+        condition = model.make_wait_condition(
+            region, copy.deepcopy(self.UNIFORM_BASELINE), "match"
+        )
+        step = model.make_wait_conditions_step(
+            [condition], on_match=on_match, target_flow=target_flow
+        )
+        step.update({"poll_ms": 10, "timeout_ms": 1000, "on_timeout": on_timeout})
+        return step
+
+    def make_matched(self, attempts=1):
+        return vision.MultiWaitOutcome(
+            "matched", 1.0, attempts, [self.make_region_eval(True)]
+        )
+
+    def make_timeout(self, attempts=2, matches=False):
+        return vision.MultiWaitOutcome(
+            "timeout", 100.0, attempts, [self.make_region_eval(matches)]
+        )
+
+    def run_flow(
+        self, flow, stop_event=None, logger=None, on_step=None, base_dir=None
+    ):
+        if stop_event is None:
+            stop_event = threading.Event()
+        with mock.patch("winapi.get_screen_size", return_value=(1920, 1080)):
+            return player.play_flow(
+                flow,
+                stop_event,
+                logger=logger,
+                on_step=on_step,
+                base_dir=base_dir,
+            )
+
+    def write_flow(self, relative_path, steps, **kwargs):
+        path = os.path.join(self.tmpdir, relative_path)
+        directory = os.path.dirname(path)
+        if directory:
+            os.makedirs(directory, exist_ok=True)
+        model.save_flow(path, make_flow(steps, **kwargs))
+        return path
+
+    def test_stop_playback_terminates_infinite_loops(self):
+        log_file = os.path.join(self.tmpdir, "stop.log")
+        logger = model.RunLogger(log_file)
+        events = []
+        flow = make_flow(
+            [{"type": "sleep", "ms": 1}, {"type": "stop_playback"}], loops=0
+        )
+        try:
+            started = time.monotonic()
+            result = self.run_flow(
+                flow, logger=logger, on_step=lambda *args: events.append(args)
+            )
+            wall_ms = (time.monotonic() - started) * 1000.0
+        finally:
+            logger.close()
+        with open(log_file, "r", encoding="utf-8") as handle:
+            content = handle.read()
+        self.assertEqual(result.status, "stopped")
+        self.assertEqual(result.executed_loops, 0)
+        self.assertEqual(result.total_steps, 2)
+        self.assertIsNone(result.error)
+        self.assertIsNone(result.failed_step)
+        self.assertLess(wall_ms, 1000.0)
+        self.assertEqual([e[2] for e in events], ["OK", "STOPPED"])
+        self.assertEqual(events[1][1], "stop_playback")
+        self.assertEqual(events[1][4], "终止回放")
+        self.assertIn("步骤 2 终止回放", content)
+        self.assertIn("结果=已终止", content)
+        self.assertIn("说明=终止回放", content)
+
+    def test_wait_conditions_matched_continue(self):
+        events = []
+        step = self.make_conditions_step("", on_match="continue", on_timeout="continue")
+        flow = make_flow([step, {"type": "sleep", "ms": 1}])
+        with mock.patch(
+            "vision.wait_for_conditions", return_value=self.make_matched(3)
+        ) as fake:
+            result = self.run_flow(
+                flow, on_step=lambda *args: events.append(args)
+            )
+        self.assertEqual(result.status, "completed", result.error)
+        self.assertEqual(fake.call_count, 1)
+        self.assertEqual([e[2] for e in events], ["OK", "OK"])
+        self.assertEqual(events[0][1], "wait_conditions")
+        self.assertEqual(events[0][4], "满足 1/1 项 尝试 3")
+
+    def test_wait_conditions_timeout_fail(self):
+        events = []
+        step = self.make_conditions_step("", on_match="continue", on_timeout="fail")
+        flow = make_flow([step, {"type": "sleep", "ms": 1}])
+        with mock.patch(
+            "vision.wait_for_conditions", return_value=self.make_timeout(4)
+        ):
+            result = self.run_flow(
+                flow, on_step=lambda *args: events.append(args)
+            )
+        self.assertEqual(result.status, "failed")
+        self.assertEqual(result.failed_step, 0)
+        self.assertEqual(result.total_steps, 2)
+        self.assertEqual(result.executed_loops, 0)
+        self.assertEqual(
+            result.error, "第 1 步（多条件等待）超时（最后满足 0/1 项）"
+        )
+        self.assertEqual([e[2] for e in events], ["TIMEOUT"])
+        self.assertEqual(events[0][4], "满足 0/1 项 尝试 4")
+
+    def test_wait_conditions_timeout_continue(self):
+        events = []
+        step = self.make_conditions_step("", on_match="continue", on_timeout="continue")
+        flow = make_flow([step, {"type": "sleep", "ms": 1}])
+        with mock.patch(
+            "vision.wait_for_conditions", return_value=self.make_timeout(4)
+        ):
+            result = self.run_flow(
+                flow, on_step=lambda *args: events.append(args)
+            )
+        self.assertEqual(result.status, "completed", result.error)
+        self.assertEqual([e[2] for e in events], ["TIMEOUT_CONTINUE", "OK"])
+        self.assertEqual(events[0][4], "满足 0/1 项 尝试 4")
+
+    def test_wait_conditions_aborted(self):
+        events = []
+        flow = make_flow(
+            [
+                self.make_conditions_step("", on_match="continue", on_timeout="continue"),
+                {"type": "sleep", "ms": 1},
+            ]
+        )
+        outcome = vision.MultiWaitOutcome("aborted", 5.0, 1, [None])
+        with mock.patch("vision.wait_for_conditions", return_value=outcome):
+            result = self.run_flow(
+                flow, on_step=lambda *args: events.append(args)
+            )
+        self.assertEqual(result.status, "aborted")
+        self.assertIsNone(result.error)
+        self.assertEqual([e[2] for e in events], ["ABORTED"])
+        self.assertEqual(events[0][4], "")
+
+    def test_call_flow_relative_nested_and_base_dir(self):
+        b_path = self.write_flow(
+            "b.macro.json",
+            [
+                {"type": "sleep", "ms": 1},
+                self.make_conditions_step("sub/c.macro.json", "call_flow", "continue"),
+            ],
+        )
+        c_path = self.write_flow(
+            os.path.join("sub", "c.macro.json"), [{"type": "sleep", "ms": 1}]
+        )
+        root_flow = make_flow(
+            [self.make_conditions_step("b.macro.json", "call_flow", "continue")]
+        )
+        log_file = os.path.join(self.tmpdir, "call.log")
+        logger = model.RunLogger(log_file)
+        events = []
+        try:
+            with mock.patch(
+                "vision.wait_for_conditions", return_value=self.make_matched(1)
+            ) as fake:
+                result = self.run_flow(
+                    root_flow,
+                    logger=logger,
+                    on_step=lambda *args: events.append(args),
+                    base_dir=self.tmpdir,
+                )
+        finally:
+            logger.close()
+        with open(log_file, "r", encoding="utf-8") as handle:
+            content = handle.read()
+        self.assertEqual(result.status, "completed", result.error)
+        self.assertEqual(result.total_steps, 1)
+        self.assertEqual(result.executed_loops, 1)
+        self.assertEqual(fake.call_count, 2)
+        # 子流程步骤不驱动主窗口 on_step，只回写根层调用步骤
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0][1], "wait_conditions")
+        self.assertEqual(events[0][2], "OK")
+        self.assertIn("已调用动作流 b.macro.json（1 轮）", events[0][4])
+        self.assertIn("开始调用动作流：%s" % os.path.abspath(b_path), content)
+        self.assertIn("开始调用动作流：%s" % os.path.abspath(c_path), content)
+        self.assertIn(
+            "子动作流结束：%s（状态=completed，轮数=1）" % os.path.abspath(b_path),
+            content,
+        )
+        self.assertIn(
+            "子动作流结束：%s（状态=completed，轮数=1）" % os.path.abspath(c_path),
+            content,
+        )
+        self.assertIn("步骤 1 固定等待", content)
+        self.assertIn("步骤 2 多条件等待", content)
+
+    def test_child_flow_uses_own_settings(self):
+        self.write_flow("b.macro.json", [{"type": "sleep", "ms": 1}], loops=2)
+        root_flow = make_flow(
+            [self.make_conditions_step("b.macro.json", "call_flow", "continue")]
+        )
+        events = []
+        with mock.patch(
+            "vision.wait_for_conditions", return_value=self.make_matched(1)
+        ):
+            result = self.run_flow(
+                root_flow,
+                on_step=lambda *args: events.append(args),
+                base_dir=self.tmpdir,
+            )
+        self.assertEqual(result.status, "completed", result.error)
+        self.assertEqual(result.total_steps, 1)
+        self.assertEqual(events[0][2], "OK")
+        self.assertIn("已调用动作流 b.macro.json（2 轮）", events[0][4])
+
+    def test_repeated_mid_flow_jumps_until_end(self):
+        self.write_flow("c.macro.json", [{"type": "sleep", "ms": 1}])
+        self.write_flow(
+            "b.macro.json",
+            [
+                {"type": "sleep", "ms": 1},
+                self.make_conditions_step("c.macro.json", "call_flow", "continue"),
+                {"type": "sleep", "ms": 1},
+            ],
+        )
+        root_flow = make_flow(
+            [
+                self.make_conditions_step("b.macro.json", "call_flow", "continue"),
+                {"type": "sleep", "ms": 1},
+                self.make_conditions_step("b.macro.json", "call_flow", "continue"),
+                {"type": "sleep", "ms": 1},
+            ]
+        )
+        events = []
+        with mock.patch(
+            "vision.wait_for_conditions", return_value=self.make_matched(1)
+        ) as fake:
+            result = self.run_flow(
+                root_flow,
+                on_step=lambda *args: events.append(args),
+                base_dir=self.tmpdir,
+            )
+        self.assertEqual(result.status, "completed", result.error)
+        self.assertEqual(result.total_steps, 4)
+        self.assertEqual(result.executed_loops, 1)
+        self.assertEqual(fake.call_count, 4)
+        self.assertEqual([e[0] for e in events], [0, 1, 2, 3])
+        self.assertEqual([e[2] for e in events], ["OK", "OK", "OK", "OK"])
+        self.assertEqual(events[0][1], "wait_conditions")
+        self.assertEqual(events[2][1], "wait_conditions")
+        self.assertIn("已调用动作流 b.macro.json（1 轮）", events[0][4])
+        self.assertIn("已调用动作流 b.macro.json（1 轮）", events[2][4])
+
+    def test_mutual_call_flow_terminates(self):
+        self.write_flow(
+            "b.macro.json",
+            [
+                {"type": "sleep", "ms": 1},
+                self.make_conditions_step("c.macro.json", "call_flow", "continue"),
+            ],
+        )
+        self.write_flow(
+            "c.macro.json",
+            [
+                {"type": "sleep", "ms": 1},
+                self.make_conditions_step("b.macro.json", "call_flow", "continue"),
+                {"type": "sleep", "ms": 1},
+            ],
+        )
+        root_flow = make_flow(
+            [self.make_conditions_step("b.macro.json", "call_flow", "continue")]
+        )
+        events = []
+        outcomes = [
+            self.make_matched(1),
+            self.make_matched(1),
+            self.make_matched(1),
+            self.make_timeout(2),
+        ]
+        with mock.patch("vision.wait_for_conditions", side_effect=outcomes) as fake:
+            result = self.run_flow(
+                root_flow,
+                on_step=lambda *args: events.append(args),
+                base_dir=self.tmpdir,
+            )
+        self.assertEqual(result.status, "completed", result.error)
+        self.assertEqual(result.total_steps, 1)
+        self.assertEqual(fake.call_count, 4)
+        self.assertEqual([e[2] for e in events], ["OK"])
+
+    def test_nested_failure_propagates(self):
+        self.write_flow("c.macro.json", [{"type": "text", "text": "x"}])
+        self.write_flow(
+            "b.macro.json",
+            [
+                self.make_conditions_step("c.macro.json", "call_flow", "continue"),
+                {"type": "sleep", "ms": 1},
+            ],
+        )
+        root_flow = make_flow(
+            [
+                self.make_conditions_step("b.macro.json", "call_flow", "continue"),
+                {"type": "sleep", "ms": 1},
+            ]
+        )
+        events = []
+        with mock.patch(
+            "vision.wait_for_conditions", return_value=self.make_matched(1)
+        ), mock.patch("winapi.send_text", side_effect=RuntimeError("boom")):
+            result = self.run_flow(
+                root_flow,
+                on_step=lambda *args: events.append(args),
+                base_dir=self.tmpdir,
+            )
+        inner = "第 1 步（输入文本）执行失败：boom"
+        middle = "第 1 步（多条件等待）调用动作流失败：" + inner
+        expected = "第 1 步（多条件等待）调用动作流失败：" + middle
+        self.assertEqual(result.status, "failed")
+        self.assertEqual(result.failed_step, 0)
+        self.assertEqual(result.executed_loops, 0)
+        self.assertEqual(result.error, expected)
+        self.assertEqual([e[2] for e in events], ["ERROR"])
+        self.assertEqual(events[0][0], 0)
+        self.assertEqual(events[0][4], "调用动作流失败：" + middle)
+
+    def test_missing_and_empty_target_flow(self):
+        root_flow = make_flow(
+            [
+                self.make_conditions_step(
+                    "missing.macro.json", "call_flow", "continue"
+                )
+            ]
+        )
+        events = []
+        with mock.patch(
+            "vision.wait_for_conditions", return_value=self.make_matched(1)
+        ):
+            result = self.run_flow(
+                root_flow,
+                on_step=lambda *args: events.append(args),
+                base_dir=self.tmpdir,
+            )
+        self.assertEqual(result.status, "failed")
+        self.assertEqual(result.failed_step, 0)
+        self.assertTrue(
+            result.error.startswith("第 1 步（多条件等待）调用动作流失败：")
+        )
+        self.assertIn("missing.macro.json", result.error)
+        self.assertEqual([e[2] for e in events], ["ERROR"])
+        self.assertTrue(events[0][4].startswith("调用动作流失败："))
+
+        empty_flow = make_flow(
+            [self.make_conditions_step("", "call_flow", "continue")]
+        )
+        events2 = []
+        with mock.patch(
+            "vision.wait_for_conditions", return_value=self.make_matched(1)
+        ):
+            result2 = self.run_flow(
+                empty_flow, on_step=lambda *args: events2.append(args)
+            )
+        self.assertEqual(result2.status, "failed")
+        self.assertEqual(result2.failed_step, 0)
+        self.assertEqual(
+            result2.error, "第 1 步（多条件等待）调用动作流失败：未填写动作流路径"
+        )
+        self.assertEqual(events2[0][2], "ERROR")
+        self.assertEqual(events2[0][4], "调用动作流失败：未填写动作流路径")
+
+    def test_child_stop_playback_propagates(self):
+        self.write_flow(
+            "c.macro.json",
+            [
+                {"type": "sleep", "ms": 1},
+                {"type": "stop_playback"},
+                {"type": "sleep", "ms": 1},
+            ],
+        )
+        self.write_flow(
+            "b.macro.json",
+            [
+                self.make_conditions_step("c.macro.json", "call_flow", "continue"),
+                {"type": "sleep", "ms": 1},
+            ],
+        )
+        root_flow = make_flow(
+            [
+                self.make_conditions_step("b.macro.json", "call_flow", "continue"),
+                {"type": "sleep", "ms": 1},
+            ]
+        )
+        log_file = os.path.join(self.tmpdir, "child_stop.log")
+        logger = model.RunLogger(log_file)
+        events = []
+        try:
+            with mock.patch(
+                "vision.wait_for_conditions", return_value=self.make_matched(1)
+            ):
+                result = self.run_flow(
+                    root_flow,
+                    logger=logger,
+                    on_step=lambda *args: events.append(args),
+                    base_dir=self.tmpdir,
+                )
+        finally:
+            logger.close()
+        with open(log_file, "r", encoding="utf-8") as handle:
+            content = handle.read()
+        self.assertEqual(result.status, "stopped")
+        self.assertEqual(result.executed_loops, 0)
+        self.assertEqual(result.total_steps, 2)
+        self.assertIsNone(result.error)
+        self.assertEqual([e[2] for e in events], ["STOPPED"])
+        self.assertEqual(events[0][0], 0)
+        self.assertEqual(events[0][4], "子动作流终止回放")
+        # C 的终止步骤、B 的调用步骤、A 的调用步骤均记录已终止
+        self.assertEqual(content.count("结果=已终止"), 3)
+        self.assertIn("子动作流终止回放", content)
+
+    def test_child_abort_propagates(self):
+        self.write_flow("b.macro.json", [{"type": "sleep", "ms": 1000}])
+        root_flow = make_flow(
+            [
+                self.make_conditions_step("b.macro.json", "call_flow", "continue"),
+                {"type": "sleep", "ms": 1},
+            ]
+        )
+        stop_event = threading.Event()
+        timer = threading.Timer(0.1, stop_event.set)
+        events = []
+        timer.start()
+        started = time.monotonic()
+        try:
+            with mock.patch(
+                "vision.wait_for_conditions", return_value=self.make_matched(1)
+            ):
+                result = self.run_flow(
+                    root_flow,
+                    stop_event=stop_event,
+                    on_step=lambda *args: events.append(args),
+                    base_dir=self.tmpdir,
+                )
+        finally:
+            timer.cancel()
+        wall_ms = (time.monotonic() - started) * 1000.0
+        self.assertEqual(result.status, "aborted")
+        self.assertIsNone(result.error)
+        self.assertEqual([e[2] for e in events], ["ABORTED"])
+        self.assertEqual(events[0][0], 0)
+        self.assertEqual(events[0][4], "")
+        self.assertLess(wall_ms, 800.0)
 
 
 if __name__ == "__main__":

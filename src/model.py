@@ -26,6 +26,8 @@ STEP_TYPES = (
     "text",
     "sleep",
     "wait_region",
+    "wait_conditions",
+    "stop_playback",
 )
 DEFAULT_SETTINGS = {"speed": 1.0, "loops": 1, "loop_interval_ms": 0}
 WAIT_DEFAULTS = {
@@ -37,6 +39,8 @@ WAIT_DEFAULTS = {
     "timeout_ms": 1800000,
     "on_timeout": "fail",
 }
+MAX_CONDITIONS = 20
+ON_MATCH_VALUES = ("continue", "call_flow")
 DEFAULT_HOTKEYS = {
     "record": "Ctrl+Alt+F9",
     "play": "Ctrl+Alt+F10",
@@ -130,6 +134,18 @@ def default_step(step_type: str) -> Dict[str, Any]:
             "timeout_ms": WAIT_DEFAULTS["timeout_ms"],
             "on_timeout": WAIT_DEFAULTS["on_timeout"],
         }
+    if step_type == "wait_conditions":
+        return {
+            "type": "wait_conditions",
+            "conditions": [],
+            "poll_ms": WAIT_DEFAULTS["poll_ms"],
+            "timeout_ms": WAIT_DEFAULTS["timeout_ms"],
+            "on_timeout": WAIT_DEFAULTS["on_timeout"],
+            "on_match": "continue",
+            "target_flow": "",
+        }
+    if step_type == "stop_playback":
+        return {"type": "stop_playback"}
     raise ValueError("未知的步骤类型：%s" % step_type)
 
 
@@ -147,6 +163,50 @@ def make_wait_region_step(
     }
     for key in ("tolerance", "min_match_ratio", "stable_hits", "poll_ms", "timeout_ms", "on_timeout"):
         step[key] = WAIT_DEFAULTS[key]
+    if comment:
+        step["comment"] = comment
+    return step
+
+
+def make_wait_condition(
+    region: Dict[str, Any],
+    baseline: List[List[str]],
+    mode: str = "match",
+) -> Dict[str, Any]:
+    """构造单个等待条件（多条件等待的子项），补齐条件级默认值。"""
+    condition = {
+        "region": copy.deepcopy(region),
+        "baseline": copy.deepcopy(baseline),
+        "mode": mode,
+    }
+    for key in ("tolerance", "min_match_ratio", "stable_hits"):
+        condition[key] = WAIT_DEFAULTS[key]
+    return condition
+
+
+def make_wait_conditions_step(
+    conditions: List[Dict[str, Any]],
+    on_match: str = "continue",
+    target_flow: str = "",
+    comment: str = "",
+) -> Dict[str, Any]:
+    """构造多条件等待步骤；conditions 深拷贝并逐项补齐默认值。"""
+    items: List[Any] = []
+    for raw in conditions or []:
+        item = copy.deepcopy(raw)
+        if isinstance(item, dict):
+            for key in ("mode", "tolerance", "min_match_ratio", "stable_hits"):
+                item.setdefault(key, WAIT_DEFAULTS[key])
+        items.append(item)
+    step: Dict[str, Any] = {
+        "type": "wait_conditions",
+        "conditions": items,
+        "poll_ms": WAIT_DEFAULTS["poll_ms"],
+        "timeout_ms": WAIT_DEFAULTS["timeout_ms"],
+        "on_timeout": WAIT_DEFAULTS["on_timeout"],
+        "on_match": on_match,
+        "target_flow": "" if target_flow is None else str(target_flow),
+    }
     if comment:
         step["comment"] = comment
     return step
@@ -193,7 +253,7 @@ def validate_step(step: Any, index: int = 0) -> List[str]:
         add("步骤启用状态必须是布尔值")
 
     if not known_type:
-        add("步骤类型必须是鼠标移动、点击、拖拽、滚轮、按键、输入文本、固定等待、等待区域之一")
+        add("步骤类型必须是鼠标移动、点击、拖拽、滚轮、按键、输入文本、固定等待、等待区域、多条件等待、终止回放之一")
         return errors
 
     if step_type == "mouse_move":
@@ -307,6 +367,70 @@ def validate_step(step: Any, index: int = 0) -> List[str]:
         on_timeout = step.get("on_timeout", WAIT_DEFAULTS["on_timeout"])
         if on_timeout not in _ON_TIMEOUT_VALUES:
             add("超时处理必须是“超时后停止”或“超时后继续”")
+
+    elif step_type == "wait_conditions":
+        conditions = step.get("conditions")
+        if not isinstance(conditions, list):
+            add("条件列表必须是列表（不能省略）")
+        else:
+            if len(conditions) < 1:
+                add("至少需要 1 个条件")
+            elif len(conditions) > MAX_CONDITIONS:
+                add("最多支持 %d 个条件" % MAX_CONDITIONS)
+            for cond_index, condition in enumerate(conditions[:MAX_CONDITIONS]):
+                cond_prefix = "条件 %d：" % (cond_index + 1)
+                if not isinstance(condition, dict):
+                    add(cond_prefix + "条件必须是对象")
+                    continue
+                region = condition.get("region")
+                if not isinstance(region, dict):
+                    add(cond_prefix + "区域必须是对象（不能省略）")
+                else:
+                    rx = region.get("x")
+                    if not _is_int(rx) or rx < 0:
+                        add(cond_prefix + "区域左上角 X 坐标必须是不小于 0 的整数")
+                    ry = region.get("y")
+                    if not _is_int(ry) or ry < 0:
+                        add(cond_prefix + "区域左上角 Y 坐标必须是不小于 0 的整数")
+                    rw = region.get("w")
+                    if not _is_int(rw) or rw < 5 or rw > 1000:
+                        add(cond_prefix + "区域宽度必须是 5 到 1000 之间的整数")
+                    rh = region.get("h")
+                    if not _is_int(rh) or rh < 5 or rh > 1000:
+                        add(cond_prefix + "区域高度必须是 5 到 1000 之间的整数")
+                cond_mode = condition.get("mode", WAIT_DEFAULTS["mode"])
+                if cond_mode not in _WAIT_MODES:
+                    add(cond_prefix + "等待模式必须是“匹配基准”或“等待消失”")
+                cond_baseline = condition.get("baseline")
+                if not _is_valid_baseline(cond_baseline):
+                    add(cond_prefix + "基准颜色必须是 5×5 的 #RRGGBB 颜色数组")
+                cond_tolerance = condition.get("tolerance", WAIT_DEFAULTS["tolerance"])
+                if not _is_int(cond_tolerance) or cond_tolerance < 0 or cond_tolerance > 255:
+                    add(cond_prefix + "颜色容差必须是 0 到 255 之间的整数")
+                cond_ratio = condition.get("min_match_ratio", WAIT_DEFAULTS["min_match_ratio"])
+                if not _is_number(cond_ratio) or cond_ratio < 0 or cond_ratio > 1:
+                    add(cond_prefix + "最低匹配比例必须是 0 到 1 之间的数字")
+                cond_stable = condition.get("stable_hits", WAIT_DEFAULTS["stable_hits"])
+                if not _is_int(cond_stable) or cond_stable < 1:
+                    add(cond_prefix + "连续命中次数必须是不小于 1 的整数")
+        poll_ms = step.get("poll_ms", WAIT_DEFAULTS["poll_ms"])
+        if not _is_int(poll_ms) or poll_ms < 10:
+            add("轮询间隔必须是不小于 10 的整数")
+        timeout_ms = step.get("timeout_ms", WAIT_DEFAULTS["timeout_ms"])
+        if not _is_number(timeout_ms) or timeout_ms < 1:
+            add("超时时间必须是不小于 1 的数字")
+        on_timeout = step.get("on_timeout", WAIT_DEFAULTS["on_timeout"])
+        if on_timeout not in _ON_TIMEOUT_VALUES:
+            add("超时处理必须是“超时后停止”或“超时后继续”")
+        on_match = step.get("on_match", "continue")
+        if on_match not in ON_MATCH_VALUES:
+            add("满足后处理必须是“继续本工作流”或“调用其他动作流”")
+        if "target_flow" in step and not isinstance(step["target_flow"], str):
+            add("调用动作流路径必须是文本")
+        elif on_match == "call_flow":
+            target_flow = step.get("target_flow", "")
+            if not isinstance(target_flow, str) or not target_flow.strip():
+                add("调用其他动作流时必须填写动作流路径")
 
     return errors
 
@@ -441,6 +565,32 @@ def wait_params(step: Dict[str, Any]) -> Dict[str, Any]:
     params = {}
     for key in ("mode", "tolerance", "min_match_ratio", "stable_hits", "poll_ms", "timeout_ms", "on_timeout"):
         params[key] = step.get(key, WAIT_DEFAULTS[key])
+    return params
+
+
+def condition_params(condition: Dict[str, Any]) -> Dict[str, Any]:
+    """单个等待条件的参数（模式/容差/比例/连续命中）与默认值合并。"""
+    params = {}
+    for key in ("mode", "tolerance", "min_match_ratio", "stable_hits"):
+        params[key] = condition.get(key, WAIT_DEFAULTS[key])
+    return params
+
+
+def multi_wait_params(step: Dict[str, Any]) -> Dict[str, Any]:
+    """多条件等待的全局参数与默认值合并。"""
+    defaults = {
+        "poll_ms": WAIT_DEFAULTS["poll_ms"],
+        "timeout_ms": WAIT_DEFAULTS["timeout_ms"],
+        "on_timeout": WAIT_DEFAULTS["on_timeout"],
+        "on_match": "continue",
+        "target_flow": "",
+    }
+    params = {}
+    for key, default in defaults.items():
+        value = step.get(key, default)
+        if key == "target_flow" and not isinstance(value, str):
+            value = ""
+        params[key] = value
     return params
 
 

@@ -105,10 +105,10 @@ class FakeRecorder:
 class TestAppMeta(unittest.TestCase):
     def test_names_and_titles(self):
         self.assertEqual(appmeta.APP_NAME, "tiny+")
-        self.assertEqual(appmeta.APP_VERSION, "0.4")
+        self.assertEqual(appmeta.APP_VERSION, "0.5")
         self.assertEqual(appmeta.window_title(), "tiny+")
-        self.assertEqual(appmeta.help_title(), "tiny+ 使用说明（v0.4）")
-        self.assertEqual(appmeta.help_title(), "%s 使用说明（v%s）" % ("tiny+", "0.4"))
+        self.assertEqual(appmeta.help_title(), "tiny+ 使用说明（v0.5）")
+        self.assertEqual(appmeta.help_title(), "%s 使用说明（v%s）" % ("tiny+", "0.5"))
 
 
 class TestManualContent(unittest.TestCase):
@@ -285,7 +285,7 @@ class TestHelpWindow(HelpWindowTestBase):
         self.assertIsNotNone(window)
         self.assertIsInstance(window, ui.HelpWindow)
         self.assertEqual(window.title(), appmeta.help_title())
-        self.assertEqual(window.title(), "tiny+ 使用说明（v0.4）")
+        self.assertEqual(window.title(), "tiny+ 使用说明（v0.5）")
         self.assertEqual(str(window.text["state"]), "disabled")
         self.assertEqual(window.close_button.cget("text"), "关闭")
         content = window.text.get("1.0", "end")
@@ -402,6 +402,56 @@ class TestHelpWindow(HelpWindowTestBase):
                 editor.destroy()
             except Exception:
                 pass
+
+    def test_help_window_releases_grab_when_hidden_and_restores(self):
+        app = self.app
+        window = app.open_help()
+        app.root.update()
+        self.assertEqual(str(window.grab_current()), str(window))
+        window.withdraw()
+        app.root.update()
+        self.assertIsNone(app.root.grab_current())
+        window.deiconify()
+        app.root.update()
+        self.assertEqual(str(window.grab_current()), str(window))
+        # 隐藏后再次点“帮助”复用已有窗口并恢复显示与 grab
+        window.withdraw()
+        app.root.update()
+        restored = app.open_help()
+        self.assertIs(restored, window)
+        app.root.update()
+        self.assertEqual(window.state(), "normal")
+        self.assertEqual(str(window.grab_current()), str(window))
+        # 主窗口获得焦点后延迟恢复活动模态子窗口
+        window.withdraw()
+        app.root.update()
+        app._on_root_focus()
+        reached = pump(
+            app.root,
+            timeout=1.0,
+            predicate=lambda: window.state() == "normal",
+        )
+        self.assertTrue(reached, "主窗口获得焦点后未恢复帮助窗口")
+        app.root.update()
+        self.assertEqual(str(window.grab_current()), str(window))
+        window.close()
+        app.root.update()
+        self.assertIsNone(app.help_window)
+
+    def test_open_help_cleans_stale_reference(self):
+        app = self.app
+        window = app.open_help()
+        self.assertIsNotNone(window)
+        window.destroy()
+        app.root.update()
+        self.assertIs(app.help_window, window)
+        reopened = app.open_help()
+        self.assertIsNotNone(reopened)
+        self.assertIsNot(reopened, window)
+        self.assertIs(app.help_window, reopened)
+        reopened.close()
+        app.root.update()
+        self.assertIsNone(app.help_window)
 
     def test_close_destroys_help_window(self):
         app = self.app
