@@ -82,8 +82,12 @@ switch ($Action) {
     'build-exe' {
         Confirm-Image
         New-Item -ItemType Directory -Force (Join-Path $WorkspaceRoot 'dist'), (Join-Path $WorkspaceRoot 'build') | Out-Null
-        # 说明书以 ASCII 文件名打进包内，避免 Wine 中文文件名/编码问题；开发时仍直接读根目录说明书
-        Copy-Item -LiteralPath (Join-Path $WorkspaceRoot '宏工具使用说明书-草稿.md') -Destination (Join-Path $WorkspaceRoot 'build\manual.md') -Force
+        # 说明书以 ASCII 文件名打进包内，避免 Wine 中文文件名/编码问题；开发时仍直接读 docs 下的说明书
+        $manualSource = Join-Path $WorkspaceRoot 'docs\宏工具使用说明书-草稿.md'
+        if (-not (Test-Path -LiteralPath $manualSource)) {
+            $manualSource = Join-Path $WorkspaceRoot '宏工具使用说明书-草稿.md'
+        }
+        Copy-Item -LiteralPath $manualSource -Destination (Join-Path $WorkspaceRoot 'build\manual.md') -Force
         if (Test-Path (Join-Path $WorkspaceRoot 'dist\macro.exe')) {
             Remove-Item -LiteralPath (Join-Path $WorkspaceRoot 'dist\macro.exe') -Force
         }
