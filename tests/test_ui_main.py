@@ -1096,5 +1096,91 @@ class TestMacroApp(unittest.TestCase):
         self.assertEqual(int(app.root.winfo_height()), 380)
 
 
+    def test_playback_stopped_status(self):
+        app = self.make_app()
+        flow = make_flow(
+            [{"type": "sleep", "ms": 1}, {"type": "stop_playback"}],
+            settings={"speed": 1.0, "loops": 0, "loop_interval_ms": 0},
+        )
+        with mock.patch("ui.messagebox.showerror") as showerror:
+            self.assertTrue(app.start_playback(flow=flow))
+            reached = pump(app.root, timeout=5.0, predicate=lambda: not app.playing)
+            self.assertTrue(reached, "终止回放流程未返回")
+            pump(app.root, 0.1)
+            showerror.assert_not_called()
+        self.assertIn("回放已终止", app.status_var.get())
+        self.assertIn("0 轮", app.status_var.get())
+        self.assertEqual(app.state_var.get(), "已完成")
+        self.assertEqual(app.progress_var.get(), "已终止于第 2 步")
+        self.assertEqual(app.play_button.cget("text"), "回放")
+
+    def test_playback_passes_base_dir_from_flow_path(self):
+        app = self.make_app()
+        flow = make_flow([{"type": "sleep", "ms": 10}])
+        flow_dir = os.path.join(self.temp_dir, "flows")
+        os.makedirs(flow_dir, exist_ok=True)
+        flow_path = os.path.join(flow_dir, "a.macro.json")
+        model.save_flow(flow_path, flow)
+        app.flow = copy.deepcopy(flow)
+        app.flow_path = flow_path
+        captured = {}
+
+        def fake_play_flow(playback_flow, stop_event, **kwargs):
+            captured["base_dir"] = kwargs.get("base_dir")
+            captured["kwargs"] = kwargs
+            return player.PlayResult(
+                status="completed",
+                executed_loops=1,
+                total_steps=1,
+                elapsed_ms=1.0,
+            )
+
+        with mock.patch("ui.player.play_flow", side_effect=fake_play_flow):
+            self.assertTrue(app.start_playback(flow=flow))
+            reached = pump(app.root, timeout=3.0, predicate=lambda: not app.playing)
+            self.assertTrue(reached)
+        self.assertEqual(captured["base_dir"], flow_dir)
+        self.assertIn("logger", captured["kwargs"])
+        self.assertTrue(callable(captured["kwargs"].get("on_step")))
+        self.assertTrue(callable(captured["kwargs"].get("on_loop")))
+
+        captured.clear()
+        app.flow_path = None
+        with mock.patch("ui.player.play_flow", side_effect=fake_play_flow):
+            self.assertTrue(app.start_playback(flow=flow))
+            reached = pump(app.root, timeout=3.0, predicate=lambda: not app.playing)
+            self.assertTrue(reached)
+        self.assertIsNone(captured["base_dir"])
+
+    def test_root_focus_restores_modal_editor_and_cleans_stale_help(self):
+        app = self.make_app()
+        app.flow = make_flow([{"type": "sleep", "ms": 10}])
+        editor = app.open_editor()
+        app.root.update()
+        editor.withdraw()
+        app.root.update()
+        app._on_root_focus()
+        reached = pump(
+            app.root, timeout=1.0, predicate=lambda: editor.state() == "normal"
+        )
+        self.assertTrue(reached, "主窗口获得焦点后未恢复编辑窗口")
+        app.root.update()
+        self.assertEqual(str(editor.grab_current()), str(editor))
+        editor.cancel()
+        app.root.update()
+        self.assertIsNone(app.editor)
+
+        help_window = app.open_help()
+        self.assertIsNotNone(help_window)
+        help_window.destroy()
+        app.root.update()
+        reopened = app.open_help()
+        self.assertIsNotNone(reopened)
+        self.assertIsNot(reopened, help_window)
+        reopened.close()
+        app.root.update()
+        self.assertIsNone(app.help_window)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -15,6 +15,8 @@ STEP_TYPE_LABELS = {
     "text": "输入文本",
     "sleep": "固定等待",
     "wait_region": "等待区域",
+    "wait_conditions": "多条件等待",
+    "stop_playback": "终止回放",
 }
 STEP_TYPES_ORDER = (
     "mouse_move",
@@ -25,11 +27,14 @@ STEP_TYPES_ORDER = (
     "text",
     "sleep",
     "wait_region",
+    "wait_conditions",
+    "stop_playback",
 )
 BUTTON_LABELS = {"left": "左键", "right": "右键", "middle": "中键"}
 ACTION_LABELS = {"press": "按下", "down": "按住", "up": "松开"}
 MODE_LABELS = {"match": "匹配基准", "not_match": "等待消失"}
 ON_TIMEOUT_LABELS = {"fail": "超时后停止", "continue": "超时后继续"}
+ON_MATCH_LABELS = {"continue": "继续本工作流", "call_flow": "调用其他动作流"}
 CLICK_COUNT_LABELS = {1: "单击", 2: "双击"}
 RESULT_LABELS = {
     "OK": "成功",
@@ -38,6 +43,7 @@ RESULT_LABELS = {
     "TIMEOUT": "超时",
     "TIMEOUT_CONTINUE": "超时后继续",
     "ERROR": "失败",
+    "STOPPED": "已终止",
 }
 
 # 与 winapi 的修饰键规范顺序保持一致：ctrl、alt、shift、win
@@ -134,6 +140,17 @@ def on_timeout_label(value: Any) -> Any:
 
 def on_timeout_from_label(text: Any) -> Optional[str]:
     value = _value_from_label(text, ON_TIMEOUT_LABELS)
+    if value is None:
+        return None
+    return str(value)
+
+
+def on_match_label(value: Any) -> Any:
+    return _label(value, ON_MATCH_LABELS)
+
+
+def on_match_from_label(text: Any) -> Optional[str]:
+    value = _value_from_label(text, ON_MATCH_LABELS)
     if value is None:
         return None
     return str(value)
@@ -322,6 +339,35 @@ def _format_step_summary(step: Dict[str, Any]) -> str:
             format_number(step.get("tolerance", 12)),
             format_number(step.get("min_match_ratio", 0.9)),
         )
+    if step_type == "wait_conditions":
+        conditions = step.get("conditions")
+        if not isinstance(conditions, list):
+            conditions = []
+        parts = []
+        for condition in conditions:
+            if not isinstance(condition, dict):
+                continue
+            region = condition.get("region") if isinstance(condition.get("region"), dict) else {}
+            parts.append(
+                "%s (%s, %s, %s×%s)"
+                % (
+                    mode_label(condition.get("mode", "match")),
+                    format_number(region.get("x", 0)),
+                    format_number(region.get("y", 0)),
+                    format_number(region.get("w", 0)),
+                    format_number(region.get("h", 0)),
+                )
+            )
+        on_match = step.get("on_match", "continue")
+        if on_match == "call_flow":
+            target = step.get("target_flow")
+            target_text = target.strip() if isinstance(target, str) else ""
+            tail = "调用动作流 %s" % (target_text if target_text else "（未设置）")
+        else:
+            tail = "继续本工作流"
+        return "多条件等待 %d 项 [%s] → %s" % (len(parts), "、".join(parts), tail)
+    if step_type == "stop_playback":
+        return "终止回放"
     return "未知步骤（%s）" % step_type
 
 

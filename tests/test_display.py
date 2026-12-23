@@ -26,8 +26,25 @@ class TestLabels(unittest.TestCase):
             "text": "输入文本",
             "sleep": "固定等待",
             "wait_region": "等待区域",
+            "wait_conditions": "多条件等待",
+            "stop_playback": "终止回放",
         }
         self.assertEqual(display.STEP_TYPE_LABELS, expected)
+        self.assertEqual(
+            display.STEP_TYPES_ORDER,
+            (
+                "mouse_move",
+                "click",
+                "drag",
+                "scroll",
+                "key",
+                "text",
+                "sleep",
+                "wait_region",
+                "wait_conditions",
+                "stop_playback",
+            ),
+        )
         for value, label in expected.items():
             self.assertEqual(display.step_type_label(value), label)
         self.assertEqual(display.step_type_label("mystery"), "mystery")
@@ -80,6 +97,18 @@ class TestLabels(unittest.TestCase):
         self.assertEqual(display.on_timeout_label("ignore"), "ignore")
         self.assertIsNone(display.on_timeout_from_label("忽略"))
 
+    def test_on_match_labels(self):
+        self.assertEqual(
+            display.ON_MATCH_LABELS,
+            {"continue": "继续本工作流", "call_flow": "调用其他动作流"},
+        )
+        for value, label in display.ON_MATCH_LABELS.items():
+            self.assertEqual(display.on_match_label(value), label)
+            self.assertEqual(display.on_match_from_label(label), value)
+            self.assertEqual(display.on_match_from_label(value), value)
+        self.assertEqual(display.on_match_label("other"), "other")
+        self.assertIsNone(display.on_match_from_label("不知道"))
+
     def test_click_count_labels(self):
         self.assertEqual(display.click_count_label(1), "单击")
         self.assertEqual(display.click_count_label(2), "双击")
@@ -104,6 +133,7 @@ class TestLabels(unittest.TestCase):
             "TIMEOUT": "超时",
             "TIMEOUT_CONTINUE": "超时后继续",
             "ERROR": "失败",
+            "STOPPED": "已终止",
         }
         self.assertEqual(display.RESULT_LABELS, expected)
         for code, label in expected.items():
@@ -373,6 +403,45 @@ class TestFormatStepLine(unittest.TestCase):
             "001 [启用] 等待区域 等待消失 (10, 20, 40×30) 容差 0 最低比例 1",
         )
 
+    def test_wait_conditions(self):
+        step = {
+            "type": "wait_conditions",
+            "conditions": [
+                {
+                    "region": {"x": 10, "y": 20, "w": 40, "h": 30},
+                    "mode": "match",
+                },
+                {
+                    "region": {"x": 1, "y": 2, "w": 5, "h": 6},
+                    "mode": "not_match",
+                },
+            ],
+            "on_match": "continue",
+            "target_flow": "",
+        }
+        self.assertEqual(
+            display.format_step_line(0, step),
+            "001 [启用] 多条件等待 2 项 [匹配基准 (10, 20, 40×30)、等待消失 (1, 2, 5×6)] → 继续本工作流",
+        )
+        step["on_match"] = "call_flow"
+        step["target_flow"] = "C:\\flows\\b.macro.json"
+        self.assertEqual(
+            display.format_step_line(0, step),
+            "001 [启用] 多条件等待 2 项 [匹配基准 (10, 20, 40×30)、等待消失 (1, 2, 5×6)] → 调用动作流 C:\\flows\\b.macro.json",
+        )
+        step["target_flow"] = "  "
+        self.assertTrue(display.format_step_line(0, step).endswith("→ 调用动作流 （未设置）"))
+        self.assertEqual(
+            display.format_step_line(0, {"type": "wait_conditions"}),
+            "001 [启用] 多条件等待 0 项 [] → 继续本工作流",
+        )
+
+    def test_stop_playback(self):
+        self.assertEqual(
+            display.format_step_line(0, {"type": "stop_playback"}),
+            "001 [启用] 终止回放",
+        )
+
     def test_unknown_type(self):
         self.assertEqual(
             display.format_step_line(0, {"type": "mystery"}),
@@ -437,6 +506,21 @@ class TestFormatStepCells(unittest.TestCase):
                 "等待区域",
                 "等待区域 匹配基准 (10, 20, 40×30) 容差 12 最低比例 0.9",
             ),
+            (
+                {
+                    "type": "wait_conditions",
+                    "conditions": [
+                        {
+                            "region": {"x": 10, "y": 20, "w": 40, "h": 30},
+                            "mode": "match",
+                        }
+                    ],
+                    "on_match": "continue",
+                },
+                "多条件等待",
+                "多条件等待 1 项 [匹配基准 (10, 20, 40×30)] → 继续本工作流",
+            ),
+            ({"type": "stop_playback"}, "终止回放", "终止回放"),
         ]
         for index0, (step, type_label, summary) in enumerate(cases):
             cells = display.format_step_cells(index0, step)

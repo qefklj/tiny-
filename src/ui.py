@@ -313,6 +313,8 @@ class MacroApp:
         self._playback_started_at = None
         self._title_text = appmeta.window_title()
         self._main_hidden_for_playback = False
+        self._editor_backup = None
+        self._modal_restore_job = None
 
         self.status_var = tk.StringVar(master=self.root, value="就绪")
         self.state_var = tk.StringVar(master=self.root, value="就绪")
@@ -473,6 +475,12 @@ class MacroApp:
             self.root.bind("<F1>", self._on_help_key)
         except Exception:
             pass
+        try:
+            # 子窗口（含 ttk 控件）的事件也会冒泡到 toplevel 绑定，处理时只认 root 自身
+            self.root.bind("<Map>", self._on_root_map, add="+")
+            self.root.bind("<FocusIn>", self._on_root_focus, add="+")
+        except Exception:
+            pass
 
         self._apply_window_geometry()
         self._apply_topmost()
@@ -581,6 +589,83 @@ class MacroApp:
             self.status_label.configure(wraplength=wraplength)
         except Exception:
             pass
+
+    # ---------- 模态子窗口恢复（返回桌面后重新显示） ----------
+    @staticmethod
+    def _window_exists(window):
+        if window is None:
+            return False
+        try:
+            return bool(window.winfo_exists())
+        except Exception:
+            return False
+
+    def _restore_modal_window(self, window):
+        """把已有的编辑/帮助窗口恢复到前台并重新抓取；失败逐项忽略。"""
+        if not self._window_exists(window):
+            return False
+        for action in (
+            lambda: window.deiconify(),
+            lambda: window.state("normal"),
+            lambda: window.lift(),
+            lambda: window.focus_force(),
+            lambda: window.grab_set(),
+        ):
+            try:
+                action()
+            except Exception:
+                pass
+        try:
+            window.update_idletasks()
+        except Exception:
+            pass
+        return True
+
+    def _on_root_map(self, event=None):
+        if event is not None and getattr(event, "widget", None) is not self.root:
+            return
+        if self._closed:
+            return
+        self._schedule_modal_restore()
+
+    def _on_root_focus(self, event=None):
+        if event is not None and getattr(event, "widget", None) is not self.root:
+            return
+        if self._closed:
+            return
+        self._schedule_modal_restore()
+
+    def _schedule_modal_restore(self):
+        if self._modal_restore_job is not None:
+            return
+        if not self._window_exists(self.editor) and not self._window_exists(self.help_window):
+            return
+        try:
+            self._modal_restore_job = self.root.after(50, self._restore_modal_child_if_needed)
+        except Exception:
+            self._modal_restore_job = None
+
+    def _restore_modal_child_if_needed(self):
+        self._modal_restore_job = None
+        if self._closed or self.playing or self.recording:
+            return
+        window = None
+        if self._window_exists(self.editor):
+            window = self.editor
+        elif self._window_exists(self.help_window):
+            window = self.help_window
+        if window is None:
+            return
+        try:
+            if window.state() == "normal" and window.winfo_viewable():
+                try:
+                    window.grab_set()
+                except Exception:
+                    pass
+                return
+        except Exception:
+            pass
+        self._restore_modal_window(window)
 
     # ---------- 主题、置顶、字号与窗口记忆 ----------
     def _theme_button_text(self):
@@ -1221,6 +1306,7 @@ class MacroApp:
         stop_event = self.stop_event
         log_target = self.log_path or model.log_path()
         total_steps = len(playback_flow.get("steps") or [])
+        base_dir = os.path.dirname(self.flow_path) if self.flow_path else None
         self._playback_started_at = time.monotonic()
         self._start_title_timer("play")
 
@@ -1255,6 +1341,7 @@ class MacroApp:
                         on_step=on_step,
                         start_index=start_index,
                         on_loop=on_loop,
+                        base_dir=base_dir,
                     )
                 except Exception as exc:
                     result = player.PlayResult(
@@ -1503,6 +1590,16 @@ class MacroApp:
                 )
                 self._set_state("已完成")
                 self.progress_var.set("已完成 %d 轮" % executed_loops)
+            elif status == "stopped":
+                self.set_status(
+                    "回放已终止（%d 轮，耗时 %.1f 毫秒）"
+                    % (executed_loops, float(getattr(result, "elapsed_ms", 0.0)))
+                )
+                self._set_state("已完成")
+                step_no = self._last_step_index + 1
+                self.progress_var.set(
+                    "已终止于第 %d 步" % step_no if step_no > 0 else "已终止"
+                )
             elif status == "aborted":
                 if self._esc_stopped:
                     self.set_status("已紧急停止（连按两次 Esc）")
@@ -1644,17 +1741,24 @@ class MacroApp:
 
     # ---------- 编辑窗口 ----------
     def open_editor(self):
+        if self.help_window is not None and not self._window_exists(self.help_window):
+            self.help_window = None
         if self.recording or self.playing or self.help_window is not None:
             return None
         if self.editor is not None:
-            try:
-                self.editor.lift()
-                self.editor.focus_force()
-            except Exception:
-                pass
-            return self.editor
+            if self._window_exists(self.editor):
+                self._restore_modal_window(self.editor)
+                return self.editor
+            # 窗口已被外部销毁：清掉失效引用后重新创建
+            self.editor = None
+            self._editor_backup = None
         if not self.sync_settings_from_ui(strict=True):
             return None
+        # 打开编辑先备份当前动作流与路径，取消时原样恢复
+        self._editor_backup = {
+            "flow": copy.deepcopy(self.flow) if self.flow is not None else None,
+            "flow_path": self.flow_path,
+        }
         if self.flow is None:
             flow = model.new_flow("未命名", winapi.get_screen_size())
             settings = self._parsed_settings or dict(model.DEFAULT_SETTINGS)
@@ -1664,17 +1768,49 @@ class MacroApp:
             self._update_file_info()
 
         def on_apply(working_flow):
-            self.flow = copy.deepcopy(working_flow)
-            self.set_status("编辑已应用（未导出）")
+            candidate = copy.deepcopy(working_flow)
+            if self.flow_path:
+                try:
+                    model.save_flow(self.flow_path, candidate)
+                except Exception as exc:
+                    self.set_status("保存失败：%s" % exc)
+                    try:
+                        messagebox.showerror("保存失败", str(exc))
+                    except Exception:
+                        pass
+                    return False
+                self.flow = candidate
+                self.set_status("编辑已应用并已保存：%s" % self.flow_path)
+            else:
+                self.flow = candidate
+                self.set_status("编辑已应用（未导出）")
+            self._editor_backup = None
             self._update_file_info()
+            return True
+
+        def on_cancel():
+            backup = self._editor_backup
+            self._editor_backup = None
+            if backup is None:
+                return
+            self.flow = (
+                copy.deepcopy(backup["flow"]) if backup.get("flow") is not None else None
+            )
+            self.flow_path = backup.get("flow_path")
+            self._update_file_info()
+            self.set_status("已取消编辑（已恢复编辑前状态）")
 
         def on_close():
             self.editor = None
+            self._editor_backup = None
             self._set_busy_state()
 
         try:
-            editor = EditorWindow(self, copy.deepcopy(self.flow), on_apply, on_close)
+            editor = EditorWindow(
+                self, copy.deepcopy(self.flow), on_apply, on_close, on_cancel=on_cancel
+            )
         except Exception as exc:
+            self._editor_backup = None
             try:
                 messagebox.showerror("无法编辑", str(exc))
             except Exception:
@@ -1686,15 +1822,15 @@ class MacroApp:
     # ---------- 帮助 ----------
     def open_help(self):
         """打开内置使用说明窗口；已打开则前置，忙碌或已有其它窗口时返回 None。"""
+        if self.editor is not None and not self._window_exists(self.editor):
+            self.editor = None
         if self.recording or self.playing or self.editor is not None:
             return None
         if self.help_window is not None:
-            try:
-                self.help_window.lift()
-                self.help_window.focus_force()
-            except Exception:
-                pass
-            return self.help_window
+            if self._window_exists(self.help_window):
+                self._restore_modal_window(self.help_window)
+                return self.help_window
+            self.help_window = None
         try:
             window = HelpWindow(self, on_close=self._on_help_closed)
         except Exception as exc:
@@ -1723,6 +1859,14 @@ class MacroApp:
         self._stop_title_timer()
         self._title_phase = "idle"
         self._main_hidden_for_playback = False
+        self._editor_backup = None
+        job = self._modal_restore_job
+        self._modal_restore_job = None
+        if job is not None:
+            try:
+                self.root.after_cancel(job)
+            except Exception:
+                pass
         self._remember_window_geometry()
         if self._countdown_job is not None:
             try:
@@ -2105,7 +2249,7 @@ def pick_region(root_widget):
 
 
 class EditorWindow(tk.Toplevel):
-    def __init__(self, app, flow, on_apply, on_close=None):
+    def __init__(self, app, flow, on_apply, on_close=None, on_cancel=None):
         super().__init__(app.root)
         self.app = app
         self.flow = copy.deepcopy(flow)
@@ -2114,6 +2258,7 @@ class EditorWindow(tk.Toplevel):
         self.steps = self.flow["steps"]
         self.on_apply = on_apply
         self.on_close = on_close
+        self.on_cancel = on_cancel
         self.selected_index = -1
         self.selected_indices = []
         self._clipboard_steps = []
@@ -2123,6 +2268,18 @@ class EditorWindow(tk.Toplevel):
         self.batch_delay_entry = None
         self.batch_delay_button = None
         self.select_same_button = None
+        self._suppress_auto_commit = False
+        self._suppress_condition_events = False
+        self._conditions = []
+        self._condition_index = -1
+        self.conditions_tree = None
+        self.add_condition_button = None
+        self.repick_condition_button = None
+        self.delete_condition_button = None
+        self.condition_up_button = None
+        self.condition_down_button = None
+        self._target_flow_entry = None
+        self._target_flow_button = None
 
         self.field_vars = {}
         self.enabled_var = None
@@ -2154,11 +2311,37 @@ class EditorWindow(tk.Toplevel):
         except Exception:
             pass
         self.protocol("WM_DELETE_WINDOW", self.cancel)
+        # 隐藏/最小化时释放 grab，恢复显示时重新 grab，避免返回桌面后隐藏窗口拦住主窗口
+        try:
+            self.bind("<Unmap>", self._on_window_unmap, add="+")
+            self.bind("<Map>", self._on_window_map, add="+")
+        except Exception:
+            pass
 
         self._build_layout()
         self.refresh_list(select_index=-1)
         try:
             self.update_idletasks()
+            self.grab_set()
+        except Exception:
+            pass
+
+    def _on_window_unmap(self, event=None):
+        if event is not None and getattr(event, "widget", None) is not self:
+            return
+        if self._closed:
+            return
+        try:
+            self.grab_release()
+        except Exception:
+            pass
+
+    def _on_window_map(self, event=None):
+        if event is not None and getattr(event, "widget", None) is not self:
+            return
+        if self._closed:
+            return
+        try:
             self.grab_set()
         except Exception:
             pass
@@ -2465,6 +2648,13 @@ class EditorWindow(tk.Toplevel):
                 pass
 
     def refresh_list(self, select_index=None, select_indices=None):
+        self._suppress_auto_commit = True
+        try:
+            self._refresh_list_inner(select_index, select_indices)
+        finally:
+            self._suppress_auto_commit = False
+
+    def _refresh_list_inner(self, select_index=None, select_indices=None):
         self._stop_test()
         if select_indices is not None:
             indices = []
@@ -2524,30 +2714,70 @@ class EditorWindow(tk.Toplevel):
             self._clear_form()
         self._update_buttons()
 
+    def _restore_tree_selection(self):
+        """把 Treeview 选区/focus 恢复到当前 selected_*，用于提交失败时阻止切换。"""
+        self._suppress_auto_commit = True
+        try:
+            if self.selected_indices:
+                valid = [
+                    str(i)
+                    for i in self.selected_indices
+                    if isinstance(i, int) and 0 <= i < len(self.steps)
+                ]
+                if valid:
+                    self.tree.selection_set(valid)
+                    if 0 <= self.selected_index < len(self.steps):
+                        self.tree.focus(str(self.selected_index))
+            else:
+                try:
+                    self.tree.selection_remove(*self.tree.selection())
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        finally:
+            self._suppress_auto_commit = False
+
     def select_step(self, index):
         self._stop_test()
+        if (
+            isinstance(index, int)
+            and 0 <= index < len(self.steps)
+            and index != self.selected_index
+        ):
+            if not self._commit_before_change():
+                return
         if not isinstance(index, int) or index < 0 or index >= len(self.steps):
-            self.selected_index = -1
-            self.selected_indices = []
+            self._suppress_auto_commit = True
             try:
-                self.tree.selection_remove(*self.tree.selection())
-            except Exception:
-                pass
+                self.selected_index = -1
+                self.selected_indices = []
+                try:
+                    self.tree.selection_remove(*self.tree.selection())
+                except Exception:
+                    pass
+            finally:
+                self._suppress_auto_commit = False
             self._clear_form()
             self._update_buttons()
             return
         self.selected_index = index
         self.selected_indices = [index]
+        self._suppress_auto_commit = True
         try:
             self.tree.selection_set(str(index))
             self.tree.focus(str(index))
             self.tree.see(str(index))
         except Exception:
             pass
+        finally:
+            self._suppress_auto_commit = False
         self._load_form(index)
         self._update_buttons()
 
     def _on_tree_select(self, event=None):
+        if self._suppress_auto_commit:
+            return
         try:
             selection = self.tree.selection()
         except Exception:
@@ -2582,6 +2812,11 @@ class EditorWindow(tk.Toplevel):
         if indices == self.selected_indices and main_index == self.selected_index:
             return
         main_changed = main_index != self.selected_index
+        if main_changed:
+            # 点击其他动作 = 保存当前动作；表单非法时留在原动作
+            if not self._commit_before_change():
+                self._restore_tree_selection()
+                return
         self.selected_indices = indices
         self.selected_index = main_index
         if main_changed:
@@ -2658,6 +2893,16 @@ class EditorWindow(tk.Toplevel):
         self._form_baseline = None
         self._form_step_type = None
         self._baseline_label_var = None
+        self._conditions = []
+        self._condition_index = -1
+        self.conditions_tree = None
+        self.add_condition_button = None
+        self.repick_condition_button = None
+        self.delete_condition_button = None
+        self.condition_up_button = None
+        self.condition_down_button = None
+        self._target_flow_entry = None
+        self._target_flow_button = None
         try:
             self.test_result_var.set("")
         except Exception:
@@ -2693,6 +2938,14 @@ class EditorWindow(tk.Toplevel):
         return combo
 
     def _load_form(self, index):
+        previous = self._suppress_auto_commit
+        self._suppress_auto_commit = True
+        try:
+            self._load_form_inner(index)
+        finally:
+            self._suppress_auto_commit = previous
+
+    def _load_form_inner(self, index):
         self._stop_test()
         self._destroy_form_children()
         self.field_vars = {}
@@ -2705,6 +2958,16 @@ class EditorWindow(tk.Toplevel):
         self._test_cells = []
         self._form_baseline = None
         self._baseline_label_var = None
+        self._conditions = []
+        self._condition_index = -1
+        self.conditions_tree = None
+        self.add_condition_button = None
+        self.repick_condition_button = None
+        self.delete_condition_button = None
+        self.condition_up_button = None
+        self.condition_down_button = None
+        self._target_flow_entry = None
+        self._target_flow_button = None
         try:
             self.test_result_var.set("")
         except Exception:
@@ -3041,6 +3304,278 @@ class EditorWindow(tk.Toplevel):
                     self._test_cells.append(cell)
             row += 1
 
+        elif step_type == "wait_conditions":
+            params = model.multi_wait_params(step)
+            raw_conditions = step.get("conditions")
+            if isinstance(raw_conditions, list):
+                for raw in raw_conditions:
+                    if not isinstance(raw, dict):
+                        continue
+                    item = copy.deepcopy(raw)
+                    cond_params = model.condition_params(item)
+                    for key in ("mode", "tolerance", "min_match_ratio", "stable_hits"):
+                        item[key] = cond_params[key]
+                    self._conditions.append(item)
+            self._condition_index = 0 if self._conditions else -1
+
+            poll_var = add_var("poll_ms", display.format_number(params["poll_ms"]))
+            self._make_entry_row(row, "轮询间隔（毫秒）", poll_var)
+            row += 1
+            timeout_var = add_var(
+                "timeout_ms", display.format_number(params["timeout_ms"])
+            )
+            self._make_entry_row(row, "超时时间（毫秒）", timeout_var)
+            row += 1
+            on_timeout_var = add_var(
+                "on_timeout",
+                _combo_display_label(
+                    params["on_timeout"],
+                    display.on_timeout_label,
+                    display.on_timeout_from_label,
+                    "fail",
+                ),
+            )
+            self._make_combo_row(
+                row,
+                "超时处理",
+                on_timeout_var,
+                [display.on_timeout_label(v) for v in ("fail", "continue")],
+            )
+            row += 1
+            on_match_var = add_var(
+                "on_match",
+                _combo_display_label(
+                    params["on_match"],
+                    display.on_match_label,
+                    display.on_match_from_label,
+                    "continue",
+                ),
+            )
+            on_match_combo = self._make_combo_row(
+                row,
+                "满足后",
+                on_match_var,
+                [display.on_match_label(v) for v in ("continue", "call_flow")],
+            )
+            on_match_combo.bind(
+                "<<ComboboxSelected>>",
+                lambda _event=None: self._update_target_flow_state(),
+            )
+            row += 1
+            target_var = add_var("target_flow", params["target_flow"] or "")
+            self._target_flow_entry = self._make_entry_row(
+                row, "调用动作流", target_var, width=30
+            )
+            row += 1
+            self._target_flow_button = ttk.Button(
+                self.form_frame,
+                text="选择动作流…",
+                style="Quiet.TButton",
+                command=lambda: self._safe(self._choose_target_flow),
+            )
+            self._target_flow_button.grid(
+                row=row, column=0, columnspan=2, sticky="w", pady=2
+            )
+            row += 1
+
+            ttk.Label(
+                self.form_frame, text="条件列表（全部满足才放行）", anchor="w"
+            ).grid(row=row, column=0, columnspan=2, sticky="w", pady=(4, 2))
+            row += 1
+            cond_frame = ttk.Frame(self.form_frame)
+            cond_frame.grid(row=row, column=0, columnspan=2, sticky="we", pady=2)
+            row += 1
+            self.conditions_tree = ttk.Treeview(
+                cond_frame,
+                columns=("index", "mode", "region", "detail"),
+                show="headings",
+                selectmode="browse",
+                height=4,
+            )
+            for column_id, title, width in (
+                ("index", "序号", 44),
+                ("mode", "模式", 76),
+                ("region", "区域", 130),
+                ("detail", "参数", 140),
+            ):
+                self.conditions_tree.heading(column_id, text=title)
+                self.conditions_tree.column(
+                    column_id,
+                    width=width,
+                    minwidth=width,
+                    anchor="w",
+                    stretch=(column_id == "detail"),
+                )
+            self.conditions_tree.pack(side="left", fill="both", expand=True)
+            cond_scroll = ttk.Scrollbar(
+                cond_frame, orient="vertical", command=self.conditions_tree.yview
+            )
+            self.conditions_tree.configure(yscrollcommand=cond_scroll.set)
+            cond_scroll.pack(side="right", fill="y")
+            self.conditions_tree.bind("<<TreeviewSelect>>", self._on_condition_select)
+
+            cond_buttons = ttk.Frame(self.form_frame)
+            cond_buttons.grid(row=row, column=0, columnspan=2, sticky="w", pady=2)
+            row += 1
+            self.add_condition_button = ttk.Button(
+                cond_buttons,
+                text="添加条件",
+                style="Quiet.TButton",
+                command=lambda: self._safe(self._add_condition),
+            )
+            self.repick_condition_button = ttk.Button(
+                cond_buttons,
+                text="重新拾取所选",
+                style="Quiet.TButton",
+                command=lambda: self._safe(self._repick_condition),
+            )
+            self.delete_condition_button = ttk.Button(
+                cond_buttons,
+                text="删除所选",
+                style="Quiet.TButton",
+                command=lambda: self._safe(self._delete_condition),
+            )
+            self.condition_up_button = ttk.Button(
+                cond_buttons,
+                text="上移",
+                width=5,
+                style="Quiet.TButton",
+                command=lambda: self._safe(self._move_condition, -1),
+            )
+            self.condition_down_button = ttk.Button(
+                cond_buttons,
+                text="下移",
+                width=5,
+                style="Quiet.TButton",
+                command=lambda: self._safe(self._move_condition, 1),
+            )
+            for button in (
+                self.add_condition_button,
+                self.repick_condition_button,
+                self.delete_condition_button,
+                self.condition_up_button,
+                self.condition_down_button,
+            ):
+                button.pack(side="left", padx=(0, 3))
+
+            selected_cond = (
+                self._conditions[self._condition_index]
+                if 0 <= self._condition_index < len(self._conditions)
+                else None
+            )
+            cond_region = (
+                selected_cond.get("region")
+                if isinstance(selected_cond, dict)
+                and isinstance(selected_cond.get("region"), dict)
+                else {}
+            )
+            cond_params = (
+                model.condition_params(selected_cond)
+                if isinstance(selected_cond, dict)
+                else dict(model.WAIT_DEFAULTS)
+            )
+            for key, label, default in (
+                ("cond_x", "条件区域 X", cond_region.get("x", 0)),
+                ("cond_y", "条件区域 Y", cond_region.get("y", 0)),
+                ("cond_w", "条件区域宽度", cond_region.get("w", 40)),
+                ("cond_h", "条件区域高度", cond_region.get("h", 40)),
+            ):
+                var = add_var(key, display.format_number(default))
+                self._make_entry_row(row, label, var)
+                row += 1
+            mode_var = add_var(
+                "cond_mode",
+                _combo_display_label(
+                    cond_params["mode"],
+                    display.mode_label,
+                    display.mode_from_label,
+                    "match",
+                ),
+            )
+            self._make_combo_row(
+                row,
+                "条件模式",
+                mode_var,
+                [display.mode_label(m) for m in ("match", "not_match")],
+            )
+            row += 1
+            tolerance_var = add_var(
+                "cond_tolerance", display.format_number(cond_params["tolerance"])
+            )
+            self._make_entry_row(row, "条件颜色容差（0～255）", tolerance_var)
+            row += 1
+            ratio_var = add_var(
+                "cond_min_match_ratio",
+                display.format_number(cond_params["min_match_ratio"]),
+            )
+            self._make_entry_row(row, "条件最低匹配比例（0～1）", ratio_var)
+            row += 1
+            stable_var = add_var(
+                "cond_stable_hits", display.format_number(cond_params["stable_hits"])
+            )
+            self._make_entry_row(row, "条件连续命中次数", stable_var)
+            row += 1
+
+            self._baseline_label_var = tk.StringVar(master=master, value="")
+            ttk.Label(
+                self.form_frame,
+                textvariable=self._baseline_label_var,
+                anchor="w",
+            ).grid(row=row, column=0, columnspan=2, sticky="w", pady=2)
+            self._update_baseline_label()
+            row += 1
+
+            button_frame = ttk.Frame(self.form_frame)
+            button_frame.grid(row=row, column=0, columnspan=2, sticky="w", pady=4)
+            row += 1
+            self.test_button = ttk.Button(
+                button_frame,
+                text="测试",
+                style="Quiet.TButton",
+                command=lambda: self._safe(self.start_or_stop_test),
+            )
+            self.test_button.pack(side="left")
+            ttk.Label(
+                self.form_frame,
+                textvariable=self.test_result_var,
+                anchor="w",
+                justify="left",
+                wraplength=320,
+            ).grid(row=row, column=0, columnspan=2, sticky="w", pady=2)
+            row += 1
+            colors = theme.palette(model.ui_theme(self.app.config))
+            self.test_canvas = tk.Canvas(
+                self.form_frame,
+                width=5 * 18 + 4,
+                height=5 * 18 + 4,
+                highlightthickness=0,
+                bg=colors["canvas_bg"],
+            )
+            theme.track(self.test_canvas, "canvas")
+            self.test_canvas.grid(row=row, column=0, columnspan=2, sticky="w", pady=2)
+            self._test_cells = []
+            for grid_row in range(5):
+                for grid_col in range(5):
+                    x0 = grid_col * 18 + 3
+                    y0 = grid_row * 18 + 3
+                    cell = self.test_canvas.create_rectangle(
+                        x0,
+                        y0,
+                        x0 + 16,
+                        y0 + 16,
+                        fill=colors["panel_alt"],
+                        outline=colors["border"],
+                    )
+                    self._test_cells.append(cell)
+            row += 1
+            self._refresh_conditions_tree(select_index=self._condition_index)
+            self._load_condition_fields()
+            self._update_target_flow_state()
+            self._update_condition_buttons()
+
+        elif step_type == "stop_playback":
+            pass
+
         else:
             ttk.Label(
                 self.form_frame, text="未知步骤类型：%s" % step_type, anchor="w"
@@ -3074,10 +3609,357 @@ class EditorWindow(tk.Toplevel):
     def _update_baseline_label(self):
         if self._baseline_label_var is None:
             return
+        if self._form_step_type == "wait_conditions":
+            baseline = None
+            if 0 <= self._condition_index < len(self._conditions):
+                baseline = self._conditions[self._condition_index].get("baseline")
+            if baseline is not None:
+                self._baseline_label_var.set(
+                    "所选条件基准颜色：已采集（5×5，重新拾取可更新）"
+                )
+            else:
+                self._baseline_label_var.set(
+                    "所选条件基准颜色：未采集（请点“重新拾取所选”）"
+                )
+            return
         if self._form_baseline is not None:
             self._baseline_label_var.set("基准颜色：已采集（5×5，重新拾取可更新）")
         else:
             self._baseline_label_var.set("基准颜色：未采集（请点“拾取区域”）")
+
+    # ---------- 多条件等待：条件列表与子表单 ----------
+    @staticmethod
+    def _condition_row_values(index, condition):
+        region = (
+            condition.get("region")
+            if isinstance(condition.get("region"), dict)
+            else {}
+        )
+        params = model.condition_params(condition)
+        return (
+            "%d" % (index + 1),
+            display.mode_label(params["mode"]),
+            "(%s, %s, %s×%s)"
+            % (
+                display.format_number(region.get("x", 0)),
+                display.format_number(region.get("y", 0)),
+                display.format_number(region.get("w", 0)),
+                display.format_number(region.get("h", 0)),
+            ),
+            "容差 %s 比例 %s 连续 %s"
+            % (
+                display.format_number(params["tolerance"]),
+                display.format_number(params["min_match_ratio"]),
+                display.format_number(params["stable_hits"]),
+            ),
+        )
+
+    def _refresh_conditions_tree(self, select_index=None):
+        tree = self.conditions_tree
+        if tree is None:
+            return
+        if select_index is None:
+            select_index = self._condition_index
+        self._suppress_condition_events = True
+        try:
+            children = tree.get_children()
+            if children:
+                tree.delete(*children)
+            for index, condition in enumerate(self._conditions):
+                try:
+                    tree.insert(
+                        "",
+                        "end",
+                        iid=str(index),
+                        values=self._condition_row_values(index, condition),
+                    )
+                except Exception:
+                    pass
+            if (
+                isinstance(select_index, int)
+                and 0 <= select_index < len(self._conditions)
+            ):
+                tree.selection_set(str(select_index))
+                tree.focus(str(select_index))
+                tree.see(str(select_index))
+        except Exception:
+            pass
+        finally:
+            self._suppress_condition_events = False
+        self._update_condition_buttons()
+
+    def _update_condition_buttons(self):
+        has_condition = 0 <= self._condition_index < len(self._conditions)
+        count = len(self._conditions)
+        for button in (
+            self.repick_condition_button,
+            self.delete_condition_button,
+        ):
+            if button is not None:
+                try:
+                    button.config(state="normal" if has_condition else "disabled")
+                except Exception:
+                    pass
+        if self.condition_up_button is not None:
+            try:
+                self.condition_up_button.config(
+                    state="normal" if has_condition and self._condition_index > 0 else "disabled"
+                )
+            except Exception:
+                pass
+        if self.condition_down_button is not None:
+            try:
+                self.condition_down_button.config(
+                    state=(
+                        "normal"
+                        if has_condition and self._condition_index < count - 1
+                        else "disabled"
+                    )
+                )
+            except Exception:
+                pass
+
+    def _load_condition_fields(self):
+        if not any(key in self.field_vars for key in ("cond_x", "cond_mode")):
+            return
+        condition = (
+            self._conditions[self._condition_index]
+            if 0 <= self._condition_index < len(self._conditions)
+            else None
+        )
+        region = (
+            condition.get("region")
+            if isinstance(condition, dict) and isinstance(condition.get("region"), dict)
+            else {}
+        )
+        params = (
+            model.condition_params(condition)
+            if isinstance(condition, dict)
+            else dict(model.WAIT_DEFAULTS)
+        )
+        values = {
+            "cond_x": display.format_number(region.get("x", 0)),
+            "cond_y": display.format_number(region.get("y", 0)),
+            "cond_w": display.format_number(region.get("w", 40)),
+            "cond_h": display.format_number(region.get("h", 40)),
+            "cond_mode": display.mode_label(params["mode"]),
+            "cond_tolerance": display.format_number(params["tolerance"]),
+            "cond_min_match_ratio": display.format_number(params["min_match_ratio"]),
+            "cond_stable_hits": display.format_number(params["stable_hits"]),
+        }
+        for key, value in values.items():
+            var = self.field_vars.get(key)
+            if var is not None:
+                try:
+                    var.set(value)
+                except Exception:
+                    pass
+        self._update_baseline_label()
+        self._update_condition_buttons()
+
+    def _parse_condition_fields(self):
+        region = {
+            "x": self._read_int("cond_x", "条件区域 X"),
+            "y": self._read_int("cond_y", "条件区域 Y"),
+            "w": self._read_int("cond_w", "条件区域宽度"),
+            "h": self._read_int("cond_h", "条件区域高度"),
+        }
+        mode = _parse_choice_label(
+            self._get_str("cond_mode", "匹配基准"),
+            "匹配基准",
+            display.mode_from_label,
+            "条件模式",
+        )
+        baseline = None
+        if 0 <= self._condition_index < len(self._conditions):
+            baseline = self._conditions[self._condition_index].get("baseline")
+        return {
+            "region": region,
+            "baseline": copy.deepcopy(baseline),
+            "mode": mode,
+            "tolerance": self._read_int("cond_tolerance", "条件颜色容差"),
+            "min_match_ratio": self._read_number(
+                "cond_min_match_ratio", "条件最低匹配比例"
+            ),
+            "stable_hits": self._read_int("cond_stable_hits", "条件连续命中次数"),
+        }
+
+    def _validate_condition(self, condition):
+        probe = {
+            "type": "wait_conditions",
+            "conditions": [condition],
+            "poll_ms": model.WAIT_DEFAULTS["poll_ms"],
+            "timeout_ms": model.WAIT_DEFAULTS["timeout_ms"],
+            "on_timeout": "fail",
+            "on_match": "continue",
+            "target_flow": "",
+        }
+        return model.validate_step(probe)
+
+    def _commit_condition_fields(self, show_error=True):
+        index = self._condition_index
+        if not (isinstance(index, int) and 0 <= index < len(self._conditions)):
+            return True
+        if not any(key in self.field_vars for key in ("cond_x", "cond_mode")):
+            return True
+        try:
+            condition = self._parse_condition_fields()
+            errors = self._validate_condition(condition)
+            if errors:
+                raise ValueError("\n".join(errors))
+        except ValueError as exc:
+            if show_error:
+                try:
+                    messagebox.showerror("字段错误", str(exc))
+                except Exception:
+                    pass
+            return False
+        self._conditions[index] = condition
+        if self.conditions_tree is not None:
+            try:
+                self.conditions_tree.item(
+                    str(index),
+                    values=self._condition_row_values(index, condition),
+                )
+            except Exception:
+                pass
+        self._update_baseline_label()
+        return True
+
+    def _on_condition_select(self, event=None):
+        if self._suppress_condition_events or self.conditions_tree is None:
+            return
+        try:
+            selection = self.conditions_tree.selection()
+        except Exception:
+            return
+        if not selection:
+            return
+        try:
+            new_index = int(selection[0])
+        except (TypeError, ValueError):
+            return
+        if not (0 <= new_index < len(self._conditions)):
+            return
+        if new_index == self._condition_index:
+            return
+        if 0 <= self._condition_index < len(self._conditions):
+            if not self._commit_condition_fields(show_error=True):
+                # 恢复原选中，避免未保存的条件修改丢失
+                self._suppress_condition_events = True
+                try:
+                    self.conditions_tree.selection_set(str(self._condition_index))
+                    self.conditions_tree.focus(str(self._condition_index))
+                except Exception:
+                    pass
+                finally:
+                    self._suppress_condition_events = False
+                return
+        self._condition_index = new_index
+        self._load_condition_fields()
+        self._update_condition_buttons()
+
+    def _add_condition(self):
+        if not self._commit_condition_fields(show_error=True):
+            return
+        picked = self._pick_region_with_hide()
+        if picked is None:
+            return
+        region, baseline = picked
+        condition = model.make_wait_condition(region, baseline, "match")
+        self._conditions.append(condition)
+        self._condition_index = len(self._conditions) - 1
+        self._refresh_conditions_tree(select_index=self._condition_index)
+        self._load_condition_fields()
+        self._ensure_window_fits()
+
+    def _repick_condition(self):
+        index = self._condition_index
+        if not (isinstance(index, int) and 0 <= index < len(self._conditions)):
+            return
+        if not self._commit_condition_fields(show_error=True):
+            return
+        picked = self._pick_region_with_hide()
+        if picked is None:
+            return
+        region, baseline = picked
+        self._conditions[index]["region"] = copy.deepcopy(region)
+        self._conditions[index]["baseline"] = copy.deepcopy(baseline)
+        self._refresh_conditions_tree(select_index=index)
+        self._load_condition_fields()
+        self._update_baseline_label()
+
+    def _delete_condition(self):
+        index = self._condition_index
+        if not (isinstance(index, int) and 0 <= index < len(self._conditions)):
+            return
+        del self._conditions[index]
+        if self._conditions:
+            self._condition_index = min(index, len(self._conditions) - 1)
+        else:
+            self._condition_index = -1
+        self._refresh_conditions_tree(select_index=self._condition_index)
+        self._load_condition_fields()
+        self._update_condition_buttons()
+
+    def _move_condition(self, delta):
+        index = self._condition_index
+        if not (isinstance(index, int) and 0 <= index < len(self._conditions)):
+            return
+        if not self._commit_condition_fields(show_error=True):
+            return
+        new_index = index + int(delta)
+        if new_index < 0 or new_index >= len(self._conditions):
+            return
+        self._conditions[index], self._conditions[new_index] = (
+            self._conditions[new_index],
+            self._conditions[index],
+        )
+        self._condition_index = new_index
+        self._refresh_conditions_tree(select_index=new_index)
+        self._load_condition_fields()
+
+    def _update_target_flow_state(self):
+        if self._target_flow_entry is None:
+            return
+        on_match = display.on_match_from_label(self._get_str("on_match", "继续本工作流"))
+        state = "normal" if on_match == "call_flow" else "disabled"
+        for widget in (self._target_flow_entry, self._target_flow_button):
+            if widget is not None:
+                try:
+                    widget.config(state=state)
+                except Exception:
+                    pass
+
+    def _choose_target_flow(self):
+        try:
+            initial_dir = self.app._last_file_dir()
+        except Exception:
+            initial_dir = None
+        path = filedialog.askopenfilename(
+            title="选择要调用的动作流",
+            filetypes=[
+                ("动作流文件", "*.macro.json"),
+                ("JSON 文件", "*.json"),
+                ("所有文件", "*.*"),
+            ],
+            initialdir=initial_dir,
+        )
+        if not path:
+            return
+        var = self.field_vars.get("target_flow")
+        if var is not None:
+            try:
+                var.set(path)
+            except Exception:
+                pass
+        on_match_var = self.field_vars.get("on_match")
+        if on_match_var is not None:
+            try:
+                on_match_var.set(display.on_match_label("call_flow"))
+            except Exception:
+                pass
+        self._update_target_flow_state()
 
     def _get_str(self, name, default=""):
         var = self.field_vars.get(name)
@@ -3103,139 +3985,215 @@ class EditorWindow(tk.Toplevel):
         return int(raw)
 
     # ---------- 编辑操作 ----------
+    def _build_form_candidate(self):
+        """从右侧表单构建候选步骤；字段解析失败抛 ValueError，未知类型返回 None。"""
+        index = self.selected_index
+        step_type = self._form_step_type or self.steps[index].get("type")
+        candidate = {"type": step_type}
+        if step_type == "mouse_move":
+            candidate["x"] = self._read_int("x", "X 坐标")
+            candidate["y"] = self._read_int("y", "Y 坐标")
+        elif step_type == "click":
+            candidate["button"] = _parse_choice_label(
+                self._get_str("button", "左键"),
+                "左键",
+                display.button_from_label,
+                "鼠标按键",
+            )
+            candidate["count"] = _parse_choice_label(
+                self._get_str("count", "单击"),
+                "单击",
+                display.click_count_from_label,
+                "点击方式",
+            )
+            current = bool(self.click_current_var.get()) if self.click_current_var is not None else False
+            if not current:
+                candidate["x"] = self._read_int("x", "X 坐标")
+                candidate["y"] = self._read_int("y", "Y 坐标")
+            modifiers_raw = self._get_str("modifiers").strip()
+            if modifiers_raw:
+                try:
+                    modifier_vks = winapi.parse_modifiers(modifiers_raw)
+                except ValueError as exc:
+                    raise ValueError("修饰键不合法：%s" % exc)
+                if modifier_vks:
+                    candidate["modifiers"] = winapi.format_modifiers(modifier_vks)
+        elif step_type == "drag":
+            for name, label in (
+                ("x", "起点 X 坐标"),
+                ("y", "起点 Y 坐标"),
+                ("to_x", "终点 X 坐标"),
+                ("to_y", "终点 Y 坐标"),
+            ):
+                candidate[name] = self._read_int(name, label)
+            candidate["button"] = _parse_choice_label(
+                self._get_str("button", "左键"),
+                "左键",
+                display.button_from_label,
+                "鼠标按键",
+            )
+            candidate["duration_ms"] = self._read_number("duration_ms", "拖拽时长")
+            modifiers_raw = self._get_str("modifiers").strip()
+            if modifiers_raw:
+                try:
+                    modifier_vks = winapi.parse_modifiers(modifiers_raw)
+                except ValueError as exc:
+                    raise ValueError("修饰键不合法：%s" % exc)
+                if modifier_vks:
+                    candidate["modifiers"] = winapi.format_modifiers(modifier_vks)
+        elif step_type == "scroll":
+            candidate["dy"] = self._read_int("dy", "滚动格数")
+        elif step_type == "key":
+            candidate["keys"] = self._get_str("keys").strip()
+            candidate["action"] = _parse_choice_label(
+                self._get_str("action", "按下"),
+                "按下",
+                display.action_from_label,
+                "按键方式",
+            )
+        elif step_type == "text":
+            candidate["text"] = self._get_str("text")
+        elif step_type == "sleep":
+            candidate["ms"] = self._read_number("ms", "等待时间")
+        elif step_type == "wait_region":
+            candidate["region"] = {
+                "x": self._read_int("x", "区域左上角 X"),
+                "y": self._read_int("y", "区域左上角 Y"),
+                "w": self._read_int("w", "区域宽度"),
+                "h": self._read_int("h", "区域高度"),
+            }
+            candidate["mode"] = _parse_choice_label(
+                self._get_str("mode", "匹配基准"),
+                "匹配基准",
+                display.mode_from_label,
+                "等待模式",
+            )
+            candidate["baseline"] = copy.deepcopy(self._form_baseline)
+            candidate["tolerance"] = self._read_int("tolerance", "颜色容差")
+            candidate["min_match_ratio"] = self._read_number(
+                "min_match_ratio", "最低匹配比例"
+            )
+            candidate["stable_hits"] = self._read_int("stable_hits", "连续命中次数")
+            candidate["poll_ms"] = self._read_int("poll_ms", "轮询间隔")
+            candidate["timeout_ms"] = self._read_number("timeout_ms", "超时时间")
+            candidate["on_timeout"] = _parse_choice_label(
+                self._get_str("on_timeout", "超时后停止"),
+                "超时后停止",
+                display.on_timeout_from_label,
+                "超时处理",
+            )
+        elif step_type == "wait_conditions":
+            if (
+                0 <= self._condition_index < len(self._conditions)
+                and any(key in self.field_vars for key in ("cond_x", "cond_mode"))
+            ):
+                condition = self._parse_condition_fields()
+                errors = self._validate_condition(condition)
+                if errors:
+                    raise ValueError("\n".join(errors))
+                self._conditions[self._condition_index] = condition
+                if self.conditions_tree is not None:
+                    try:
+                        self.conditions_tree.item(
+                            str(self._condition_index),
+                            values=self._condition_row_values(
+                                self._condition_index, condition
+                            ),
+                        )
+                    except Exception:
+                        pass
+            candidate["conditions"] = copy.deepcopy(self._conditions)
+            candidate["poll_ms"] = self._read_int("poll_ms", "轮询间隔")
+            candidate["timeout_ms"] = self._read_number("timeout_ms", "超时时间")
+            candidate["on_timeout"] = _parse_choice_label(
+                self._get_str("on_timeout", "超时后停止"),
+                "超时后停止",
+                display.on_timeout_from_label,
+                "超时处理",
+            )
+            candidate["on_match"] = _parse_choice_label(
+                self._get_str("on_match", "继续本工作流"),
+                "继续本工作流",
+                display.on_match_from_label,
+                "满足后处理",
+            )
+            candidate["target_flow"] = self._get_str("target_flow").strip()
+        elif step_type == "stop_playback":
+            pass
+        else:
+            return None
+
+        comment = self._get_str("comment")
+        if comment:
+            candidate["comment"] = comment
+        delay_raw = self._get_str("delay_ms", "0").strip()
+        if delay_raw == "":
+            delay_value = 0
+        else:
+            if not _NUMBER_RE.match(delay_raw):
+                raise ValueError("执行前等待 必须是数字")
+            delay_value = float(delay_raw) if "." in delay_raw else int(delay_raw)
+        if delay_value:
+            candidate["delay_ms"] = delay_value
+        enabled = bool(self.enabled_var.get()) if self.enabled_var is not None else True
+        if not enabled:
+            candidate["enabled"] = False
+        return candidate
+
+    def _commit_current_form(self, show_error=True):
+        """校验并写回当前选中步骤（不重建列表，只原地更新该行）。"""
+        index = self.selected_index
+        if not (isinstance(index, int) and 0 <= index < len(self.steps)):
+            return True
+        if self._form_step_type is None:
+            return True
+        step_type = self.steps[index].get("type")
+        if self._form_step_type != step_type:
+            return True
+        try:
+            candidate = self._build_form_candidate()
+            if candidate is None:
+                return False
+            errors = model.validate_step(candidate, index)
+            if errors:
+                raise ValueError("\n".join(errors))
+        except ValueError as exc:
+            if show_error:
+                try:
+                    messagebox.showerror("字段错误", str(exc))
+                except Exception:
+                    pass
+            return False
+        self.steps[index] = candidate
+        try:
+            self.tree.item(
+                str(index),
+                values=self._row_values(index, candidate),
+                tags=self._row_tags(index, candidate),
+            )
+        except Exception:
+            pass
+        return True
+
+    def _commit_before_change(self):
+        """切换步骤或执行会改动列表的操作前，先保存当前表单。"""
+        if self._suppress_auto_commit:
+            return True
+        if not (
+            isinstance(self.selected_index, int)
+            and 0 <= self.selected_index < len(self.steps)
+        ):
+            return True
+        if self._form_step_type is None:
+            return True
+        return self._commit_current_form(show_error=True)
+
     def apply_form(self):
         index = self.selected_index
         if not (isinstance(index, int) and 0 <= index < len(self.steps)):
             return False
-        step_type = self._form_step_type or self.steps[index].get("type")
-        try:
-            candidate = {"type": step_type}
-            if step_type == "mouse_move":
-                candidate["x"] = self._read_int("x", "X 坐标")
-                candidate["y"] = self._read_int("y", "Y 坐标")
-            elif step_type == "click":
-                candidate["button"] = _parse_choice_label(
-                    self._get_str("button", "左键"),
-                    "左键",
-                    display.button_from_label,
-                    "鼠标按键",
-                )
-                candidate["count"] = _parse_choice_label(
-                    self._get_str("count", "单击"),
-                    "单击",
-                    display.click_count_from_label,
-                    "点击方式",
-                )
-                current = bool(self.click_current_var.get()) if self.click_current_var is not None else False
-                if not current:
-                    candidate["x"] = self._read_int("x", "X 坐标")
-                    candidate["y"] = self._read_int("y", "Y 坐标")
-                modifiers_raw = self._get_str("modifiers").strip()
-                if modifiers_raw:
-                    try:
-                        modifier_vks = winapi.parse_modifiers(modifiers_raw)
-                    except ValueError as exc:
-                        raise ValueError("修饰键不合法：%s" % exc)
-                    if modifier_vks:
-                        candidate["modifiers"] = winapi.format_modifiers(modifier_vks)
-            elif step_type == "drag":
-                for name, label in (
-                    ("x", "起点 X 坐标"),
-                    ("y", "起点 Y 坐标"),
-                    ("to_x", "终点 X 坐标"),
-                    ("to_y", "终点 Y 坐标"),
-                ):
-                    candidate[name] = self._read_int(name, label)
-                candidate["button"] = _parse_choice_label(
-                    self._get_str("button", "左键"),
-                    "左键",
-                    display.button_from_label,
-                    "鼠标按键",
-                )
-                candidate["duration_ms"] = self._read_number("duration_ms", "拖拽时长")
-                modifiers_raw = self._get_str("modifiers").strip()
-                if modifiers_raw:
-                    try:
-                        modifier_vks = winapi.parse_modifiers(modifiers_raw)
-                    except ValueError as exc:
-                        raise ValueError("修饰键不合法：%s" % exc)
-                    if modifier_vks:
-                        candidate["modifiers"] = winapi.format_modifiers(modifier_vks)
-            elif step_type == "scroll":
-                candidate["dy"] = self._read_int("dy", "滚动格数")
-            elif step_type == "key":
-                candidate["keys"] = self._get_str("keys").strip()
-                candidate["action"] = _parse_choice_label(
-                    self._get_str("action", "按下"),
-                    "按下",
-                    display.action_from_label,
-                    "按键方式",
-                )
-            elif step_type == "text":
-                candidate["text"] = self._get_str("text")
-            elif step_type == "sleep":
-                candidate["ms"] = self._read_number("ms", "等待时间")
-            elif step_type == "wait_region":
-                candidate["region"] = {
-                    "x": self._read_int("x", "区域左上角 X"),
-                    "y": self._read_int("y", "区域左上角 Y"),
-                    "w": self._read_int("w", "区域宽度"),
-                    "h": self._read_int("h", "区域高度"),
-                }
-                candidate["mode"] = _parse_choice_label(
-                    self._get_str("mode", "匹配基准"),
-                    "匹配基准",
-                    display.mode_from_label,
-                    "等待模式",
-                )
-                candidate["baseline"] = copy.deepcopy(self._form_baseline)
-                candidate["tolerance"] = self._read_int("tolerance", "颜色容差")
-                candidate["min_match_ratio"] = self._read_number(
-                    "min_match_ratio", "最低匹配比例"
-                )
-                candidate["stable_hits"] = self._read_int("stable_hits", "连续命中次数")
-                candidate["poll_ms"] = self._read_int("poll_ms", "轮询间隔")
-                candidate["timeout_ms"] = self._read_number("timeout_ms", "超时时间")
-                candidate["on_timeout"] = _parse_choice_label(
-                    self._get_str("on_timeout", "超时后停止"),
-                    "超时后停止",
-                    display.on_timeout_from_label,
-                    "超时处理",
-                )
-            else:
-                return False
-
-            comment = self._get_str("comment")
-            if comment:
-                candidate["comment"] = comment
-            delay_raw = self._get_str("delay_ms", "0").strip()
-            if delay_raw == "":
-                delay_value = 0
-            else:
-                if not _NUMBER_RE.match(delay_raw):
-                    raise ValueError("执行前等待 必须是数字")
-                delay_value = float(delay_raw) if "." in delay_raw else int(delay_raw)
-            if delay_value:
-                candidate["delay_ms"] = delay_value
-            enabled = bool(self.enabled_var.get()) if self.enabled_var is not None else True
-            if not enabled:
-                candidate["enabled"] = False
-        except ValueError as exc:
-            try:
-                messagebox.showerror("字段错误", str(exc))
-            except Exception:
-                pass
+        if not self._commit_current_form(show_error=True):
             return False
-
-        errors = model.validate_step(candidate)
-        if errors:
-            try:
-                messagebox.showerror("字段错误", "\n".join(errors))
-            except Exception:
-                pass
-            return False
-
-        self.steps[index] = candidate
         self.refresh_list(select_index=index)
         return True
 
@@ -3264,11 +4222,9 @@ class EditorWindow(tk.Toplevel):
         step_type = display.step_type_from_label(str(step_type or "").strip())
         if step_type is None:
             return
-        has_selection = 0 <= self.selected_index < len(self.steps)
+        if not self._commit_before_change():
+            return
         if step_type == "wait_region":
-            if has_selection:
-                if not self.apply_form():
-                    return
             insert_at = self._insert_after_selection()
             picked = self._pick_region_with_hide()
             if picked is None:
@@ -3279,6 +4235,23 @@ class EditorWindow(tk.Toplevel):
             except Exception:
                 return
             # 新增动作默认带 50ms 执行前等待
+            step["delay_ms"] = NEW_STEP_DELAY_MS
+            self.steps.insert(insert_at, step)
+            self.refresh_list(insert_at)
+            return
+        if step_type == "wait_conditions":
+            insert_at = self._insert_after_selection()
+            picked = self._pick_region_with_hide()
+            if picked is None:
+                return
+            region, baseline = picked
+            try:
+                condition = model.make_wait_condition(region, baseline, "match")
+                step = model.make_wait_conditions_step(
+                    [condition], "continue", ""
+                )
+            except Exception:
+                return
             step["delay_ms"] = NEW_STEP_DELAY_MS
             self.steps.insert(insert_at, step)
             self.refresh_list(insert_at)
@@ -3296,6 +4269,11 @@ class EditorWindow(tk.Toplevel):
         indices = self._selected_step_indices()
         if not indices:
             return
+        if not self._commit_before_change():
+            return
+        indices = self._selected_step_indices()
+        if not indices:
+            return
         self._stop_test()
         for index in reversed(indices):
             del self.steps[index]
@@ -3306,6 +4284,11 @@ class EditorWindow(tk.Toplevel):
             self.refresh_list(new_index)
 
     def duplicate_selected(self):
+        indices = self._selected_step_indices()
+        if not indices:
+            return
+        if not self._commit_before_change():
+            return
         indices = self._selected_step_indices()
         if not indices:
             return
@@ -3325,6 +4308,11 @@ class EditorWindow(tk.Toplevel):
         index = self.selected_index
         if not (0 <= index < len(self.steps)):
             return
+        if not self._commit_before_change():
+            return
+        index = self.selected_index
+        if not (0 <= index < len(self.steps)):
+            return
         new_index = index + int(delta)
         if new_index < 0 or new_index >= len(self.steps):
             return
@@ -3336,6 +4324,11 @@ class EditorWindow(tk.Toplevel):
         self.refresh_list(new_index)
 
     def toggle_enabled(self):
+        indices = self._selected_step_indices()
+        if not indices:
+            return
+        if not self._commit_before_change():
+            return
         indices = self._selected_step_indices()
         if not indices:
             return
@@ -3356,12 +4349,19 @@ class EditorWindow(tk.Toplevel):
         indices = self._selected_step_indices()
         if not indices:
             return False
+        if not self._commit_before_change():
+            return False
+        indices = self._selected_step_indices()
+        if not indices:
+            return False
         self._clipboard_steps = [copy.deepcopy(self.steps[i]) for i in indices]
         self.app.set_status("已复制 %d 个动作" % len(self._clipboard_steps))
         return True
 
     def paste_clipboard(self):
         if not self._clipboard_steps:
+            return False
+        if not self._commit_before_change():
             return False
         self._stop_test()
         insert_at = self._insert_after_selection()
@@ -3389,6 +4389,11 @@ class EditorWindow(tk.Toplevel):
 
     # ---------- 批量等待时间 ----------
     def apply_batch_delay(self):
+        indices = self._selected_step_indices()
+        if not indices:
+            return False
+        if not self._commit_before_change():
+            return False
         indices = self._selected_step_indices()
         if not indices:
             return False
@@ -3428,6 +4433,8 @@ class EditorWindow(tk.Toplevel):
 
     # ---------- 选中相同动作 ----------
     def select_same_steps(self):
+        if not self._commit_before_change():
+            return 0
         base_index = self.selected_index
         if not (0 <= base_index < len(self.steps)):
             indices = self._selected_step_indices()
@@ -3577,6 +4584,9 @@ class EditorWindow(tk.Toplevel):
         ]
         if not moving:
             return "break"
+        if not self._commit_before_change():
+            self._restore_tree_selection()
+            return "break"
         insert_at = state["insert_at"]
         new_steps = _reorder_steps(self.steps, moving, insert_at)
         if new_steps == self.steps:
@@ -3596,9 +4606,7 @@ class EditorWindow(tk.Toplevel):
         index = self.selected_index
         if not (0 <= index < len(self.steps)):
             return
-        if model.get_delay_ms(self.steps[index]) <= _LONG_DELAY_MS:
-            return
-        if not self.apply_form():
+        if not self._commit_before_change():
             return
         index = self.selected_index
         if not (0 <= index < len(self.steps)):
@@ -3713,7 +4721,8 @@ class EditorWindow(tk.Toplevel):
         index = self.selected_index
         if not (0 <= index < len(self.steps)):
             return
-        if self.steps[index].get("type") != "wait_region":
+        step_type = self.steps[index].get("type")
+        if step_type not in ("wait_region", "wait_conditions"):
             return
         if not self.apply_form():
             return
@@ -3723,9 +4732,17 @@ class EditorWindow(tk.Toplevel):
         if not (0 <= index < len(self.steps)):
             return
         step = self.steps[index]
-        if not isinstance(step.get("region"), dict) or step.get("baseline") is None:
+        if step.get("type") != step_type:
             return
-        params = model.wait_params(step)
+        if step_type == "wait_region":
+            if not isinstance(step.get("region"), dict) or step.get("baseline") is None:
+                return
+            params = model.wait_params(step)
+        else:
+            conditions = step.get("conditions")
+            if not isinstance(conditions, list) or not conditions:
+                return
+            params = model.multi_wait_params(step)
         try:
             self._test_poll_ms = max(50, int(params.get("poll_ms", 100)))
         except Exception:
@@ -3747,25 +4764,69 @@ class EditorWindow(tk.Toplevel):
                 self._stop_test()
                 return
             step = self.steps[index]
-            if step.get("type") != "wait_region" or not isinstance(step.get("region"), dict):
+            step_type = step.get("type")
+            if step_type == "wait_region":
+                if not isinstance(step.get("region"), dict):
+                    self._stop_test()
+                    return
+                params = model.wait_params(step)
+                evaluation = vision.evaluate_region(
+                    step["region"],
+                    step.get("baseline"),
+                    params["tolerance"],
+                    params["min_match_ratio"],
+                )
+                self.test_result_var.set(
+                    "匹配 %d/25 = %.1f%%（%s）"
+                    % (
+                        evaluation.hit_count,
+                        evaluation.ratio * 100.0,
+                        "匹配基准" if evaluation.matches_baseline else "不匹配基准",
+                    )
+                )
+                self._draw_test_cells(evaluation.hits)
+            elif step_type == "wait_conditions":
+                conditions = step.get("conditions")
+                if not isinstance(conditions, list) or not conditions:
+                    self._stop_test()
+                    return
+                selected = self._condition_index
+                if not (0 <= selected < len(conditions)):
+                    selected = 0
+                parts = []
+                selected_hits = None
+                for cond_index, condition in enumerate(conditions):
+                    if not isinstance(condition, dict) or not isinstance(
+                        condition.get("region"), dict
+                    ):
+                        continue
+                    cond_params = model.condition_params(condition)
+                    evaluation = vision.evaluate_region(
+                        condition["region"],
+                        condition.get("baseline"),
+                        cond_params["tolerance"],
+                        cond_params["min_match_ratio"],
+                    )
+                    parts.append(
+                        "条件 %d：匹配 %d/25 = %.1f%%（%s）"
+                        % (
+                            cond_index + 1,
+                            evaluation.hit_count,
+                            evaluation.ratio * 100.0,
+                            "匹配基准"
+                            if evaluation.matches_baseline
+                            else "不匹配基准",
+                        )
+                    )
+                    if cond_index == selected:
+                        selected_hits = evaluation.hits
+                if parts:
+                    self.test_result_var.set("；".join(parts))
+                if selected_hits is not None:
+                    self._draw_test_cells(selected_hits)
+            else:
                 self._stop_test()
                 return
-            params = model.wait_params(step)
-            evaluation = vision.evaluate_region(
-                step["region"],
-                step.get("baseline"),
-                params["tolerance"],
-                params["min_match_ratio"],
-            )
-            self.test_result_var.set(
-                "匹配 %d/25 = %.1f%%（%s）"
-                % (
-                    evaluation.hit_count,
-                    evaluation.ratio * 100.0,
-                    "匹配基准" if evaluation.matches_baseline else "不匹配基准",
-                )
-            )
-            self._draw_test_cells(evaluation.hits)
         except Exception:
             pass
         if self._test_running:
@@ -3857,19 +4918,26 @@ class EditorWindow(tk.Toplevel):
                 return
         if self.on_apply is not None:
             try:
-                self.on_apply(copy.deepcopy(self.flow))
+                applied = self.on_apply(copy.deepcopy(self.flow))
             except Exception:
-                pass
-        self._close_window()
+                applied = False
+            if applied is False:
+                return
+        self._close_window(applied=True)
 
     def cancel(self):
-        self._close_window()
+        self._close_window(applied=False)
 
-    def _close_window(self):
+    def _close_window(self, applied=False):
         if self._closed:
             return
         self._closed = True
         self._stop_test()
+        if not applied and self.on_cancel is not None:
+            try:
+                self.on_cancel()
+            except Exception:
+                pass
         theme.untrack(self.test_canvas)
         try:
             self.grab_release()
@@ -3905,6 +4973,12 @@ class HelpWindow(tk.Toplevel):
             pass
         self.protocol("WM_DELETE_WINDOW", self.close)
         self.bind("<Escape>", self._on_escape)
+        # 隐藏时释放 grab，恢复显示时重新 grab，避免返回桌面后隐藏窗口拦住主窗口
+        try:
+            self.bind("<Unmap>", self._on_window_unmap, add="+")
+            self.bind("<Map>", self._on_window_map, add="+")
+        except Exception:
+            pass
 
         bottom = ttk.Frame(self, padding=8)
         bottom.pack(side="bottom", fill="x")
@@ -3971,6 +5045,26 @@ class HelpWindow(tk.Toplevel):
                 self.text.configure(state="disabled")
             except Exception:
                 pass
+
+    def _on_window_unmap(self, event=None):
+        if event is not None and getattr(event, "widget", None) is not self:
+            return
+        if self._closed:
+            return
+        try:
+            self.grab_release()
+        except Exception:
+            pass
+
+    def _on_window_map(self, event=None):
+        if event is not None and getattr(event, "widget", None) is not self:
+            return
+        if self._closed:
+            return
+        try:
+            self.grab_set()
+        except Exception:
+            pass
 
     def _on_escape(self, event=None):
         self.close()

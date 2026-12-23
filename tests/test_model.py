@@ -68,14 +68,43 @@ def make_valid_wait_step():
     return model.make_wait_region_step(region, copy.deepcopy(VALID_BASELINE))
 
 
+def make_valid_condition(x=10, y=20, mode="match"):
+    return model.make_wait_condition(
+        {"x": x, "y": y, "w": 40, "h": 40},
+        copy.deepcopy(VALID_BASELINE),
+        mode,
+    )
+
+
+def make_valid_wait_conditions_step():
+    return model.make_wait_conditions_step(
+        [make_valid_condition(10, 20, "match"), make_valid_condition(60, 70, "not_match")],
+        "continue",
+        "",
+    )
+
+
 class TestConstants(unittest.TestCase):
     def test_constants(self):
         self.assertEqual(model.FORMAT_NAME, "macro-flow")
         self.assertEqual(model.FORMAT_VERSION, 1)
         self.assertEqual(
             model.STEP_TYPES,
-            ("mouse_move", "click", "drag", "scroll", "key", "text", "sleep", "wait_region"),
+            (
+                "mouse_move",
+                "click",
+                "drag",
+                "scroll",
+                "key",
+                "text",
+                "sleep",
+                "wait_region",
+                "wait_conditions",
+                "stop_playback",
+            ),
         )
+        self.assertEqual(model.MAX_CONDITIONS, 20)
+        self.assertEqual(model.ON_MATCH_VALUES, ("continue", "call_flow"))
         self.assertEqual(
             model.DEFAULT_SETTINGS,
             {"speed": 1.0, "loops": 1, "loop_interval_ms": 0},
@@ -163,8 +192,25 @@ class TestFlowBuilding(unittest.TestCase):
                 "on_timeout": "fail",
             },
         )
+        self.assertEqual(
+            model.default_step("wait_conditions"),
+            {
+                "type": "wait_conditions",
+                "conditions": [],
+                "poll_ms": 100,
+                "timeout_ms": 1800000,
+                "on_timeout": "fail",
+                "on_match": "continue",
+                "target_flow": "",
+            },
+        )
+        self.assertEqual(model.default_step("stop_playback"), {"type": "stop_playback"})
         # 每次返回新对象
         self.assertIsNot(model.default_step("wait_region")["region"], model.default_step("wait_region")["region"])
+        self.assertIsNot(
+            model.default_step("wait_conditions")["conditions"],
+            model.default_step("wait_conditions")["conditions"],
+        )
         with self.assertRaises(ValueError):
             model.default_step("unknown")
 
@@ -189,6 +235,45 @@ class TestFlowBuilding(unittest.TestCase):
         step2 = model.make_wait_region_step({"x": 0, "y": 0, "w": 40, "h": 40}, VALID_BASELINE, comment="")
         self.assertNotIn("comment", step2)
         self.assertEqual(step2["mode"], "match")
+
+    def test_make_wait_condition_and_step(self):
+        region = {"x": 10, "y": 20, "w": 40, "h": 40}
+        baseline = copy.deepcopy(VALID_BASELINE)
+        condition = model.make_wait_condition(region, baseline, "not_match")
+        self.assertEqual(
+            condition,
+            {
+                "region": {"x": 10, "y": 20, "w": 40, "h": 40},
+                "baseline": baseline,
+                "mode": "not_match",
+                "tolerance": 12,
+                "min_match_ratio": 0.9,
+                "stable_hits": 2,
+            },
+        )
+        # 深拷贝：修改原输入不影响条件
+        region["w"] = 500
+        baseline[0][0] = "#000000"
+        self.assertEqual(condition["region"]["w"], 40)
+        self.assertEqual(condition["baseline"][0][0], "#2F6FEB")
+
+        raw_condition = make_valid_condition(1, 2)
+        raw_condition.pop("tolerance")
+        step = model.make_wait_conditions_step(
+            [raw_condition], on_match="call_flow", target_flow="b.macro.json", comment="跳转"
+        )
+        self.assertEqual(step["type"], "wait_conditions")
+        self.assertEqual(step["on_match"], "call_flow")
+        self.assertEqual(step["target_flow"], "b.macro.json")
+        self.assertEqual(step["comment"], "跳转")
+        self.assertEqual(step["poll_ms"], model.WAIT_DEFAULTS["poll_ms"])
+        self.assertEqual(step["timeout_ms"], model.WAIT_DEFAULTS["timeout_ms"])
+        self.assertEqual(step["on_timeout"], model.WAIT_DEFAULTS["on_timeout"])
+        self.assertEqual(step["conditions"][0]["tolerance"], model.WAIT_DEFAULTS["tolerance"])
+        self.assertEqual(step["conditions"][0]["min_match_ratio"], model.WAIT_DEFAULTS["min_match_ratio"])
+        self.assertEqual(step["conditions"][0]["stable_hits"], model.WAIT_DEFAULTS["stable_hits"])
+        self.assertNotIn("comment", model.make_wait_conditions_step([make_valid_condition()], comment=""))
+        self.assertEqual(model.validate_step(step), [])
 
     def test_sample_flow_is_valid(self):
         flow = copy.deepcopy(SAMPLE_FLOW)
@@ -447,6 +532,92 @@ class TestValidation(unittest.TestCase):
         candidate["min_match_ratio"] = 0
         self.assertEqual(model.validate_step(candidate), [])
 
+    def test_wait_conditions_errors(self):
+        step = make_valid_wait_conditions_step()
+        self.assertEqual(model.validate_step(step), [])
+
+        default_step = model.default_step("wait_conditions")
+        errors = self.assert_step_error(default_step, "至少需要 1 个条件")
+        self.assertTrue(errors[0].startswith("第 1 步（多条件等待）："), errors)
+
+        def mutate(mutator, keyword):
+            candidate = copy.deepcopy(step)
+            mutator(candidate)
+            return self.assert_step_error(candidate, keyword)
+
+        mutate(lambda s: s.pop("conditions"), "条件列表必须是列表")
+        mutate(lambda s: s.__setitem__("conditions", "bad"), "条件列表必须是列表")
+        mutate(lambda s: s.__setitem__("conditions", []), "至少需要 1 个条件")
+        mutate(
+            lambda s: s.__setitem__("conditions", [copy.deepcopy(s["conditions"][0])] * 21),
+            "最多支持 20 个条件",
+        )
+        mutate(lambda s: s["conditions"].__setitem__(0, "bad"), "条件 1：条件必须是对象")
+
+        def cond_error(mutator, keyword, cond_index=0):
+            candidate = copy.deepcopy(step)
+            mutator(candidate["conditions"][cond_index])
+            errors = self.assert_step_error(candidate, keyword)
+            self.assertTrue(
+                any(("条件 %d：" % (cond_index + 1)) in error for error in errors), errors
+            )
+            return errors
+
+        cond_error(lambda c: c.pop("region"), "区域必须是对象")
+        cond_error(lambda c: c.__setitem__("region", "bad"), "区域必须是对象")
+        cond_error(lambda c: c["region"].__setitem__("w", 4), "区域宽度")
+        cond_error(lambda c: c["region"].__setitem__("w", 1001), "区域宽度")
+        cond_error(lambda c: c["region"].__setitem__("h", 4), "区域高度")
+        cond_error(lambda c: c["region"].__setitem__("h", 1001), "区域高度")
+        cond_error(lambda c: c["region"].__setitem__("x", -1), "区域左上角 X")
+        cond_error(lambda c: c["region"].__setitem__("y", -1), "区域左上角 Y")
+        cond_error(lambda c: c.__setitem__("mode", "other"), "等待模式")
+        cond_error(lambda c: c.__setitem__("baseline", None), "基准颜色")
+        cond_error(lambda c: c.__setitem__("tolerance", 256), "颜色容差")
+        cond_error(lambda c: c.__setitem__("tolerance", -1), "颜色容差")
+        cond_error(lambda c: c.__setitem__("min_match_ratio", 1.2), "最低匹配比例")
+        cond_error(lambda c: c.__setitem__("min_match_ratio", -0.1), "最低匹配比例")
+        cond_error(lambda c: c.__setitem__("stable_hits", 0), "连续命中次数")
+        # 第二个条件独立校验，错误前缀为“条件 2：”
+        cond_error(lambda c: c.__setitem__("mode", "other"), "等待模式", cond_index=1)
+
+        mutate(lambda s: s.__setitem__("poll_ms", 9), "轮询间隔")
+        mutate(lambda s: s.__setitem__("poll_ms", "100"), "轮询间隔")
+        mutate(lambda s: s.__setitem__("timeout_ms", 0), "超时时间")
+        mutate(lambda s: s.__setitem__("on_timeout", "ignore"), "超时处理")
+        mutate(lambda s: s.__setitem__("on_match", "other"), "满足后处理")
+        mutate(lambda s: s.__setitem__("target_flow", 123), "调用动作流路径必须是文本")
+        mutate(
+            lambda s: s.update({"on_match": "call_flow", "target_flow": ""}),
+            "调用其他动作流时必须填写动作流路径",
+        )
+        mutate(
+            lambda s: s.update({"on_match": "call_flow", "target_flow": "   "}),
+            "调用其他动作流时必须填写动作流路径",
+        )
+
+        # 合法边界：20 个条件、call_flow 带路径、默认字段可省略
+        candidate = copy.deepcopy(step)
+        candidate["conditions"] = [
+            make_valid_condition() for _ in range(model.MAX_CONDITIONS)
+        ]
+        candidate.update({"on_match": "call_flow", "target_flow": "b.macro.json"})
+        self.assertEqual(model.validate_step(candidate), [])
+        candidate["conditions"][0] = {
+            "region": {"x": 0, "y": 0, "w": 5, "h": 1000},
+            "baseline": copy.deepcopy(VALID_BASELINE),
+        }
+        self.assertEqual(model.validate_step(candidate), [])
+
+    def test_stop_playback_validation(self):
+        self.assertEqual(model.validate_step({"type": "stop_playback"}), [])
+        self.assertEqual(
+            model.validate_step({"type": "stop_playback", "comment": "结束", "delay_ms": 5}),
+            [],
+        )
+        self.assert_step_error({"type": "stop_playback", "delay_ms": -1}, "执行前等待")
+        self.assert_step_error({"type": "stop_playback", "enabled": "yes"}, "步骤启用状态")
+
     def test_index_prefix_and_collect_all(self):
         errors = model.validate_step({"type": "sleep", "ms": -5}, 2)
         self.assertTrue(errors)
@@ -568,6 +739,55 @@ class TestAccessors(unittest.TestCase):
         self.assertEqual(params["tolerance"], 20)
         self.assertEqual(params["poll_ms"], 100)
         self.assertNotIn("unknown", params)
+
+    def test_condition_and_multi_wait_params(self):
+        self.assertEqual(
+            model.condition_params({}),
+            {
+                "mode": "match",
+                "tolerance": 12,
+                "min_match_ratio": 0.9,
+                "stable_hits": 2,
+            },
+        )
+        condition = {"mode": "not_match", "tolerance": 20, "unknown": 1}
+        params = model.condition_params(condition)
+        self.assertEqual(
+            set(params.keys()),
+            {"mode", "tolerance", "min_match_ratio", "stable_hits"},
+        )
+        self.assertEqual(params["mode"], "not_match")
+        self.assertEqual(params["tolerance"], 20)
+        self.assertNotIn("unknown", params)
+
+        defaults = model.multi_wait_params({})
+        self.assertEqual(
+            defaults,
+            {
+                "poll_ms": 100,
+                "timeout_ms": 1800000,
+                "on_timeout": "fail",
+                "on_match": "continue",
+                "target_flow": "",
+            },
+        )
+        self.assertIsNot(defaults, model.WAIT_DEFAULTS)
+        step = {
+            "poll_ms": 50,
+            "timeout_ms": 1000,
+            "on_timeout": "continue",
+            "on_match": "call_flow",
+            "target_flow": "b.macro.json",
+            "unknown": 1,
+        }
+        params = model.multi_wait_params(step)
+        self.assertEqual(params["poll_ms"], 50)
+        self.assertEqual(params["timeout_ms"], 1000)
+        self.assertEqual(params["on_timeout"], "continue")
+        self.assertEqual(params["on_match"], "call_flow")
+        self.assertEqual(params["target_flow"], "b.macro.json")
+        self.assertNotIn("unknown", params)
+        self.assertEqual(model.multi_wait_params({"target_flow": 123})["target_flow"], "")
 
     def test_delay_and_enabled(self):
         self.assertEqual(model.get_delay_ms({}), 0.0)

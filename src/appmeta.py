@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """程序显示名与版本号（界面标题等共用）。"""
 APP_NAME = "tiny+"
-APP_VERSION = "0.4"
+APP_VERSION = "0.5"
 
 
 def window_title() -> str:
