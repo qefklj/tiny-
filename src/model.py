@@ -61,6 +61,7 @@ _COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
 _INT_TEXT_RE = re.compile(r"^[+-]?\d+$")
 _TRUE_TEXTS = ("1", "true", "yes", "on")
 _CONDITION_SIZE_RE = re.compile(r"^\s*(\d+)\s*[xX*×]\s*(\d+)\s*$")
+_STEP_MARKER_RE = re.compile(r"(?m)^([ \t]*)<\d+>[ \t]*")
 _BUTTONS = ("left", "right", "middle")
 _KEY_ACTIONS = ("press", "down", "up")
 _WAIT_MODES = ("match", "not_match")
@@ -244,7 +245,7 @@ def validate_step(step: Any, index: int = 0) -> List[str]:
 
     # 通用字段
     if "comment" in step and not isinstance(step["comment"], str):
-        add("备注必须是文本")
+        add("注释必须是文本")
     if "delay_ms" in step:
         delay = step["delay_ms"]
         if not _is_number(delay) or delay < 0:
@@ -513,8 +514,9 @@ def validate_flow(data: Any) -> List[str]:
 def load_flow(path: str) -> Dict[str, Any]:
     with open(path, "r", encoding="utf-8-sig") as handle:
         text = handle.read()
+    # 兼容两种写法：标准 JSON，以及 save_flow 输出的步骤行前带 <N> 序号标记的文本
     try:
-        data = json.loads(text)
+        data = json.loads(_STEP_MARKER_RE.sub(r"\1", text))
     except ValueError as exc:
         raise FlowError(["不是合法的 JSON：%s" % exc])
     errors = validate_flow(data)
@@ -523,11 +525,54 @@ def load_flow(path: str) -> Dict[str, Any]:
     return data
 
 
+def _ordered_step(step: Any) -> Any:
+    """步骤序列化时把注释 comment 放在最前面，方便直接改 JSON 时先看到关键说明。"""
+    if not isinstance(step, dict):
+        return step
+    ordered: Dict[str, Any] = {}
+    if "comment" in step:
+        ordered["comment"] = step["comment"]
+    for key, value in step.items():
+        if key != "comment":
+            ordered[key] = value
+    return ordered
+
+
+def format_flow_text(flow: Dict[str, Any]) -> str:
+    """生成便于直接编辑的动作流文本。
+
+    - 顶层字段保持缩进 2 的 JSON 排版；
+    - steps 中每个步骤占一行，行首带 <1>、<2>… 序号标记（加载时忽略），便于搜索定位；
+    - 每个步骤内 comment 排在最前面，其余字段保持原有顺序。
+    """
+    blocks: List[str] = []
+    for key, value in flow.items():
+        key_text = json.dumps(key, ensure_ascii=False)
+        if key == "steps" and isinstance(value, list):
+            if not value:
+                blocks.append("  %s: []" % key_text)
+                continue
+            step_lines: List[str] = []
+            last = len(value) - 1
+            for index, step in enumerate(value):
+                step_text = json.dumps(_ordered_step(step), ensure_ascii=False)
+                comma = "," if index < last else ""
+                step_lines.append("    <%d> %s%s" % (index + 1, step_text, comma))
+            blocks.append(
+                "  %s: [\n%s\n  ]" % (key_text, "\n".join(step_lines))
+            )
+        else:
+            rendered = json.dumps(value, ensure_ascii=False, indent=2)
+            rendered = rendered.replace("\n", "\n  ")
+            blocks.append("  %s: %s" % (key_text, rendered))
+    return "{\n" + ",\n".join(blocks) + "\n}\n"
+
+
 def save_flow(path: str, flow: Dict[str, Any]) -> None:
     errors = validate_flow(flow)
     if errors:
         raise FlowError(errors)
-    text = json.dumps(flow, ensure_ascii=False, indent=2) + "\n"
+    text = format_flow_text(flow)
     _atomic_write_text(path, text)
 
 
