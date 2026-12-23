@@ -4,7 +4,7 @@ import os
 import sys
 from typing import List, Tuple
 
-# 开发时直接读取项目根目录的说明书草稿；打包后读取随 exe 一起打入的 manual.md
+# 开发时直接读取 docs/ 下的说明书草稿（兼容项目根目录旧位置）；打包后读取随 exe 一起打入的 manual.md
 SOURCE_MANUAL_NAME = "宏工具使用说明书-草稿.md"
 FROZEN_MANUAL_NAME = "manual.md"
 
@@ -21,6 +21,9 @@ def manual_path() -> str:
         return os.path.join(base, FROZEN_MANUAL_NAME)
     src_dir = os.path.dirname(os.path.abspath(__file__))
     project_root = os.path.dirname(src_dir)
+    docs_path = os.path.join(project_root, "docs", SOURCE_MANUAL_NAME)
+    if os.path.isfile(docs_path):
+        return docs_path
     return os.path.join(project_root, SOURCE_MANUAL_NAME)
 
 

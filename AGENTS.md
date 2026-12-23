@@ -24,5 +24,5 @@
 - 本地 Windows Python 3.12 可快速跑单测（`python -m unittest discover -s tests -p "test_xxx.py"`），仅作预检，结果以 Docker + Wine 为准。
 - 容器内访问中文文件名依赖 `LANG=C.UTF-8`；打包时说明书以 ASCII 名 `manual.md` 进入 exe。
 - 禁止后台残留：结束前停项目容器并执行 `docker desktop stop`、`wsl --shutdown`。
-- 改动功能后同步更新 `README.md`、`宏工具使用说明书-草稿.md`、`docs/specs/00-接口契约.md`、`docs/验收报告.md`；设计以此前已确认的 `docs/specs/08-*.md` 为准。
+- 改动功能后同步更新 `README.md`、`docs/宏工具使用说明书-草稿.md`、`docs/specs/00-接口契约.md`、`docs/验收报告.md`；设计以此前已确认的 `docs/specs/08-*.md` 为准。
 - 不变量：动作流 JSON 字段与枚举值（英文）、`macro.ini` 既有键名、`macro.log` 格式、`.macro.json` 扩展名保持不变，只允许新增。

@@ -4,7 +4,7 @@
 
 ## 当前状态
 
-- 方案：`宏工具初步方案-v0.3.md`（v0.3.1；v0.2 的界面中文化/改名/导入导出/内置帮助变更见 `docs/specs/07-v0.2中文化改名与内置帮助.md`，v0.3 的界面美化、舒适度提升与 Esc 保底退出见 `docs/specs/08-v0.3-界面美化和舒适度提升.md`，v0.4 的修饰键点击、任务栏读秒与编辑交互升级见 `docs/specs/09-v0.4-修饰键点击与任务栏读秒及编辑交互升级.md`，v0.5 的编辑自动保存/落盘备份、多条件等待、动作流跳转、终止回放与返回桌面修复见 `docs/specs/10-v0.5-编辑自动保存与多条件等待及返回桌面修复.md`，v0.5.1 的注释置顶与步骤序号 JSON 格式见 `docs/specs/11-v0.5.1-注释置顶与步骤序号JSON格式.md`）。
+- 方案：`docs/宏工具初步方案-v0.3.md`（v0.3.1；v0.2 的界面中文化/改名/导入导出/内置帮助变更见 `docs/specs/07-v0.2中文化改名与内置帮助.md`，v0.3 的界面美化、舒适度提升与 Esc 保底退出见 `docs/specs/08-v0.3-界面美化和舒适度提升.md`，v0.4 的修饰键点击、任务栏读秒与编辑交互升级见 `docs/specs/09-v0.4-修饰键点击与任务栏读秒及编辑交互升级.md`，v0.5 的编辑自动保存/落盘备份、多条件等待、动作流跳转、终止回放与返回桌面修复见 `docs/specs/10-v0.5-编辑自动保存与多条件等待及返回桌面修复.md`，v0.5.1 的注释置顶与步骤序号 JSON 格式见 `docs/specs/11-v0.5.1-注释置顶与步骤序号JSON格式.md`）。
 - 实现：v0.5.1（在 v0.5 基础上，步骤注释在 JSON 中排在最前面、编辑窗口标签改为“注释”；动作流 JSON 每个步骤单行显示并带 `<1>`、`<2>`… 前缀序号，便于直接编辑与搜索定位，旧版标准 JSON 仍可导入）。
 - 自动验收：`env/` Docker + Wine(win7) 兼容环境探针 9/9 通过，全量测试与录制端到端脚本通过，`dist\tiny+.exe` 可打包并在容器内启动（`tests/exe_smoke.sh`，含 F1 帮助窗口烟测）。
 - M0b 真机复核：**待进行**。需把 `env/probe/m0_probe.py`、`env/probe/hello_tk.py` 拷到目标 Win7 复核运行库、tkinter、真实网页等待区域、半透明框选、取色耗时、`Alt+Tab`、中文输入等，清单见方案 §11 与 `docs/验收总计划.md` §4。
@@ -58,11 +58,11 @@
 src/                    应用源码（main.py、ui.py、player.py、vision.py、recorder.py、model.py、winapi.py、display.py、theme.py、estop.py、appmeta.py、help_content.py）
 tests/                  单元测试（test_*.py）、录制端到端脚本（recorder_e2e.*）、exe 烟测（exe_smoke.sh）
 env/                    Docker + Wine(win7) + Xvfb 兼容验证环境（Dockerfile、env.ps1、probe/）
-docs/                   验收总计划与各步骤 spec（docs/specs/）
+docs/                   验收总计划、各步骤 spec（docs/specs/）、方案与说明书
+  docs/宏工具初步方案-v0.3.md    方案 v0.3.1（设计、接口、风险、里程碑）
+  docs/宏工具使用说明书-草稿.md  面向使用者的操作说明（已按当前实现同步，并会内置进 exe 供“帮助”/F1 查看）
 dist/                   打包产物（dist\tiny+.exe，由构建生成）
 build.ps1               打包脚本（本机 Docker 或联网 Windows 构建机）
-宏工具初步方案-v0.3.md    方案 v0.3.1（设计、接口、风险、里程碑）
-宏工具使用说明书-草稿.md  面向使用者的操作说明（已按当前实现同步，并会内置进 exe 供“帮助”/F1 查看）
 ```
 
 `build/` 为 PyInstaller 中间文件目录（打包前会把说明书复制为 `build\manual.md`），`venv/` 仅在联网构建机方式下生成。
@@ -118,11 +118,11 @@ docker run --rm -e LANG=C.UTF-8 -v "E:\work\tiny+:/work" -w /work macro-win7-env
 - 等待区域固定 5×5 网格取色比较，支持 `match`（界面显示“匹配基准”，匹配基准才放行）与 `not_match`（界面显示“等待消失”，不再匹配基准才放行），带容差、命中比例、连续命中次数、轮询间隔、超时（默认 1800000 毫秒，即 30 分钟）与超时处理（`fail` 超时后停止 / `continue` 超时后继续）；详细字段与默认值见说明书第 9 节和方案 §6。
 - 多条件等待（`wait_conditions`）包含 `conditions` 列表（最多 20 项，每项含 `region/baseline/mode/tolerance/min_match_ratio/stable_hits`），所有条件同时满足（AND）才放行；全局字段 `poll_ms`、`timeout_ms`、`on_timeout`、`on_match`（`continue` 继续本工作流 / `call_flow` 调用其他动作流）与 `target_flow`（目标动作流路径，相对路径相对当前动作流所在目录解析）。调用其他动作流支持多层嵌套、反复跳转与相互调用，直到正常结束或被终止。`stop_playback`（终止回放）执行后立即结束整个回放（含无限循环与所有跳转层），结果状态为 `stopped`（步骤结果 `STOPPED`/“已终止”）。
 - 程序配置 `macro.ini` 与 exe（或源码入口）同目录，目录不可写时改用 `%APPDATA%\macro\`；既有键名保持 `[hotkeys] record/play/wait_at_cursor`、`[record] mouse_path/condition_size`、`[ui] last_file`。v0.3 新增 `[ui] theme`（`light` / `dark`）、`[ui] font_scale`（`1.0` / `1.25` / `1.5`）、`[ui] always_on_top`（`0` / `1`）、`[ui] window_geometry`（记忆的主窗口位置大小）、`[playback] countdown_ms`（回放前倒计时毫秒，0–10000，默认 3000）与 `[safety] esc_stop`（`0` 关闭 Esc 保底退出）、`[safety] esc_double_ms`（连按窗口毫秒，500–5000，默认 2000）。旧 ini 缺新键时自动取默认值。运行日志 `macro.log` 同目录，每步一行（时间、步骤序号、中文步骤名、耗时=… 毫秒、中文结果，等待区域另附说明），`info` 行以“信息”开头；超过 1 MB 轮转为 `macro.log.1`。
-- 具体操作与编辑窗口用法见《宏工具使用说明书-草稿.md》（同样内置在程序的“帮助”/F1 中）；设计依据与边界见《宏工具初步方案-v0.3.md》。
+- 具体操作与编辑窗口用法见《docs/宏工具使用说明书-草稿.md》（同样内置在程序的“帮助”/F1 中）；设计依据与边界见《docs/宏工具初步方案-v0.3.md》。
 
 ## 打包与真机注意
 
-- 产物：`dist\tiny+.exe`（PyInstaller 5.13.2，`--onefile --noconsole --noupx --name "tiny+"`，并通过 `--add-data "<build>\manual.md;."` 内置使用说明书，约 8–15 MB）；打包前会先把《宏工具使用说明书-草稿.md》复制为 `build\manual.md`，并清理旧的 `dist\macro.exe`。
+- 产物：`dist\tiny+.exe`（PyInstaller 5.13.2，`--onefile --noconsole --noupx --name "tiny+"`，并通过 `--add-data "<build>\manual.md;."` 内置使用说明书，约 8–15 MB）；打包前会先把《docs/宏工具使用说明书-草稿.md》（兼容根目录旧位置）复制为 `build\manual.md`，并清理旧的 `dist\macro.exe`。
 - 构建：
   - 本机：`pwsh env\env.ps1 build-exe` 或 `pwsh build.ps1 -UseDocker`（Docker + Wine 环境）。
   - 联网 Windows 构建机：`pwsh build.ps1`（需 64 位 Python 3.8.6；脚本复制说明书到 `build\manual.md`、创建 `venv` 并从阿里云 PyPI 镜像安装 `pyinstaller==5.13.2` 后打包；目标程序需管理员权限时加 `-UacAdmin`）。两种用法的前置条件见 `build.ps1` 顶部注释。

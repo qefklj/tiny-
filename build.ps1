@@ -102,9 +102,13 @@ if ($LASTEXITCODE -ne 0) { throw '安装 PyInstaller 失败，请检查网络或
 $buildDir = Join-Path $Root 'build'
 $distDir = Join-Path $Root 'dist'
 New-Item -ItemType Directory -Force $buildDir, $distDir | Out-Null
-# 说明书以 ASCII 文件名打进包内，避免命令行编码问题；开发时仍直接读根目录说明书
+# 说明书以 ASCII 文件名打进包内，避免命令行编码问题；开发时仍直接读 docs 下的说明书
+$manualSource = Join-Path $Root 'docs\宏工具使用说明书-草稿.md'
+if (-not (Test-Path -LiteralPath $manualSource)) {
+    $manualSource = Join-Path $Root '宏工具使用说明书-草稿.md'
+}
 $manualFile = Join-Path $buildDir 'manual.md'
-Copy-Item -LiteralPath (Join-Path $Root '宏工具使用说明书-草稿.md') -Destination $manualFile -Force
+Copy-Item -LiteralPath $manualSource -Destination $manualFile -Force
 $oldArtifact = Join-Path $distDir 'macro.exe'
 if (Test-Path $oldArtifact) {
     Remove-Item -LiteralPath $oldArtifact -Force
