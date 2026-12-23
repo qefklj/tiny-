@@ -452,7 +452,7 @@ class TestFormatStepLine(unittest.TestCase):
         line = display.format_step_line(
             0, {"type": "sleep", "ms": 100, "comment": "等页面加载"}
         )
-        self.assertEqual(line, "001 [启用] 固定等待 100 毫秒  备注：等页面加载")
+        self.assertEqual(line, "001 [启用] 固定等待 100 毫秒  注释：等页面加载")
         line = display.format_step_line(
             0, {"type": "click", "x": 1, "y": 2, "delay_ms": 1500}
         )
@@ -473,7 +473,7 @@ class TestFormatStepLine(unittest.TestCase):
             },
         )
         self.assertEqual(
-            line, "002 [禁用] 左键单击 (1, 2)  备注：慢  [长等待 1200.5 毫秒]"
+            line, "002 [禁用] 左键单击 (1, 2)  注释：慢  [长等待 1200.5 毫秒]"
         )
 
 
@@ -554,7 +554,7 @@ class TestFormatStepCells(unittest.TestCase):
         self.assertIs(cells["enabled"], False)
         self.assertEqual(cells["type"], "点击")
         self.assertEqual(
-            cells["summary"], "左键单击 (1, 2)  备注：慢  [长等待 1200.5 毫秒]"
+            cells["summary"], "左键单击 (1, 2)  注释：慢  [长等待 1200.5 毫秒]"
         )
         self.assertEqual(cells["delay_ms"], 1200.5)
 

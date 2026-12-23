@@ -189,7 +189,7 @@ def _canonical_keys(value):
 
 
 def _action_signature(step):
-    """动作内容签名：忽略等待时间（delay_ms）、启用状态与备注，用于“选中相同动作”。
+    """动作内容签名：忽略等待时间（delay_ms）、启用状态与注释，用于“选中相同动作”。
 
     按步骤类型补齐默认值后再比较：录制生成的步骤常省略默认字段（如 click 的
     button/count、key 的 action），而编辑表单“应用修改”会把默认值显式写回；
@@ -3584,7 +3584,7 @@ class EditorWindow(tk.Toplevel):
 
         # 通用字段
         comment_var = add_var("comment", step.get("comment", ""))
-        self._make_entry_row(row, "备注", comment_var, width=30)
+        self._make_entry_row(row, "注释", comment_var, width=30)
         row += 1
         delay_var = add_var("delay_ms", display.format_number(step.get("delay_ms", 0)))
         self._make_entry_row(row, "执行前等待（毫秒）", delay_var)

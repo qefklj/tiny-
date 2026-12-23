@@ -372,12 +372,12 @@ def _format_step_summary(step: Dict[str, Any]) -> str:
 
 
 def format_step_cells(index0: int, step: Dict[str, Any]) -> Dict[str, Any]:
-    """步骤的分列数据：序号、启用状态、中文步骤名、摘要（含备注与长等待提示）、延时。"""
+    """步骤的分列数据：序号、启用状态、中文步骤名、摘要（含注释与长等待提示）、延时。"""
     enabled = bool(step.get("enabled", True))
     summary = _format_step_summary(step)
     comment = step.get("comment")
     if comment:
-        summary += "  备注：%s" % comment
+        summary += "  注释：%s" % comment
     try:
         delay_ms = float(step.get("delay_ms", 0) or 0)
     except (TypeError, ValueError):
@@ -395,7 +395,7 @@ def format_step_cells(index0: int, step: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def format_step_line(index0: int, step: Dict[str, Any]) -> str:
-    """编辑窗口列表行：序号、启用状态、中文步骤摘要、备注与长等待提示。"""
+    """编辑窗口列表行：序号、启用状态、中文步骤摘要、注释与长等待提示。"""
     cells = format_step_cells(index0, step)
     prefix = "%s [%s] " % (cells["index"], "启用" if cells["enabled"] else "禁用")
     return prefix + cells["summary"]

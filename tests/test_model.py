@@ -403,7 +403,7 @@ class TestValidation(unittest.TestCase):
         errors = self.assert_step_error({"type": "mouse_move", "x": 1, "y": 2, "delay_ms": -1}, "执行前等待")
         self.assertTrue(errors[0].startswith("第 1 步（鼠标移动）："), errors)
         self.assert_step_error({"type": "mouse_move", "x": 1, "y": 2, "enabled": "yes"}, "步骤启用状态")
-        self.assert_step_error({"type": "mouse_move", "x": 1, "y": 2, "comment": 5}, "备注")
+        self.assert_step_error({"type": "mouse_move", "x": 1, "y": 2, "comment": 5}, "注释")
         self.assert_step_error({"type": "mouse_move", "x": "a", "y": 2}, "X 坐标")
         self.assert_step_error({"type": "mouse_move", "x": 1, "y": 2.5}, "Y 坐标")
 
@@ -669,9 +669,60 @@ class TestFlowIO(unittest.TestCase):
         with open(path, "rb") as handle:
             raw = handle.read()
         self.assertFalse(raw.startswith(b"\xef\xbb\xbf"))
-        self.assertEqual(raw.decode("utf-8"), json.dumps(flow, ensure_ascii=False, indent=2) + "\n")
+        text = raw.decode("utf-8")
+        self.assertEqual(text, model.format_flow_text(flow))
         self.assertTrue(raw.endswith(b"\n"))
         self.assertEqual(os.listdir(self.tmpdir), ["flow.json"])
+
+    def test_saved_text_has_numbered_step_lines_and_comment_first(self):
+        flow = copy.deepcopy(SAMPLE_FLOW)
+        # 故意把 comment 放在步骤字典末尾，保存时仍应排到最前面
+        flow["steps"][0] = {"type": "click", "x": 860, "y": 180, "comment": "点击查询"}
+        path = os.path.join(self.tmpdir, "flow.macro.json")
+        model.save_flow(path, flow)
+        with open(path, "r", encoding="utf-8") as handle:
+            lines = handle.read().splitlines()
+        step_lines = [line for line in lines if line.lstrip().startswith("<")]
+        self.assertEqual(len(step_lines), len(flow["steps"]))
+        self.assertTrue(step_lines[0].startswith('    <1> {"comment": "点击查询", "type": "click"'))
+        self.assertTrue(step_lines[1].startswith("    <2> "))
+        self.assertTrue(step_lines[-1].startswith("    <%d> " % len(flow["steps"])))
+        self.assertTrue(step_lines[0].endswith(","))
+        self.assertFalse(step_lines[-1].endswith(","))
+        # 每个步骤只占一行（不会出现多行缩进的步骤对象）
+        for line in step_lines:
+            self.assertIn("{", line)
+            self.assertTrue(line.rstrip().endswith("}") or line.rstrip().endswith("},"))
+        # 非步骤顶层字段保持缩进 JSON
+        self.assertIn('  "format": "macro-flow",', lines)
+        self.assertIn('  "steps": [', lines)
+        self.assertIn("  ]", lines)
+
+    def test_save_does_not_mutate_step_key_order(self):
+        flow = copy.deepcopy(SAMPLE_FLOW)
+        flow["steps"] = [{"type": "sleep", "ms": 10, "comment": "等待"}]
+        before = list(flow["steps"][0].keys())
+        model.save_flow(os.path.join(self.tmpdir, "order.macro.json"), flow)
+        self.assertEqual(list(flow["steps"][0].keys()), before)
+
+    def test_load_accepts_plain_json_and_strips_step_markers(self):
+        flow = copy.deepcopy(SAMPLE_FLOW)
+        # 旧版纯 JSON（无 <N> 标记）仍可加载
+        plain_path = os.path.join(self.tmpdir, "plain.json")
+        with open(plain_path, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(flow, ensure_ascii=False, indent=2))
+        self.assertEqual(model.load_flow(plain_path), flow)
+        # 带 <N> 标记（含多余空格、错乱序号）也可加载，标记不进入数据
+        marked = model.format_flow_text(flow).replace("<1>", "<99>").replace(
+            "    <2>", "      <2>"
+        )
+        marked_path = os.path.join(self.tmpdir, "marked.json")
+        with open(marked_path, "w", encoding="utf-8") as handle:
+            handle.write(marked)
+        loaded = model.load_flow(marked_path)
+        self.assertEqual(loaded, flow)
+        for step in loaded["steps"]:
+            self.assertFalse(any(isinstance(k, str) and k.startswith("<") for k in step))
 
     def test_load_with_bom(self):
         flow = copy.deepcopy(SAMPLE_FLOW)

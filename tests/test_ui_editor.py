@@ -212,7 +212,7 @@ class EditorTestBase(unittest.TestCase):
             (
                 "002",
                 "点击",
-                "左键单击 (10, 20)  备注：慢  [长等待 1500 毫秒]",
+                "左键单击 (10, 20)  注释：慢  [长等待 1500 毫秒]",
                 "1500",
                 "✓",
             ),
@@ -244,7 +244,7 @@ class EditorTestBase(unittest.TestCase):
         )
         self.assertEqual(
             editor._format_step(1, editor.steps[1]),
-            "002 [启用] 左键单击 (10, 20)  备注：慢  [长等待 1500 毫秒]",
+            "002 [启用] 左键单击 (10, 20)  注释：慢  [长等待 1500 毫秒]",
         )
 
     def test_tree_columns_scale_with_font_scale(self):
@@ -1590,12 +1590,17 @@ class TestEditorV05(unittest.TestCase):
         editor = self.open_with_flow(flow, flow_path=flow_path)
         editor.select_step(0)
         editor.field_vars["ms"].set("250")
+        editor.field_vars["comment"].set("关键步骤")
         editor.confirm()
         app.root.update()
         self.assertIsNone(app.editor)
         self.assertEqual(app.flow["steps"][0]["ms"], 250)
         with open(flow_path, "r", encoding="utf-8") as handle:
-            saved = json.load(handle)
+            raw_text = handle.read()
+        self.assertIn(
+            '<1> {"comment": "关键步骤", "type": "sleep", "ms": 250', raw_text
+        )
+        saved = model.load_flow(flow_path)
         self.assertEqual(saved["steps"][0]["ms"], 250)
         self.assertEqual(model.validate_flow(saved), [])
         self.assertIn("编辑已应用并已保存", app.status_var.get())
@@ -1811,7 +1816,7 @@ class TestEditorV05(unittest.TestCase):
         editor.field_vars["comment"].set("结束")
         self.assertTrue(editor.apply_form())
         self.assertEqual(editor.steps[0]["comment"], "结束")
-        self.assertIn("备注：结束", self.row_summary(editor, 0))
+        self.assertIn("注释：结束", self.row_summary(editor, 0))
         self.assertEqual(model.validate_step(editor.steps[0], 0), [])
 
     def test_modal_editor_hidden_releases_grab_and_restores(self):

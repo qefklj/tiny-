@@ -105,10 +105,10 @@ class FakeRecorder:
 class TestAppMeta(unittest.TestCase):
     def test_names_and_titles(self):
         self.assertEqual(appmeta.APP_NAME, "tiny+")
-        self.assertEqual(appmeta.APP_VERSION, "0.5")
+        self.assertEqual(appmeta.APP_VERSION, "0.5.1")
         self.assertEqual(appmeta.window_title(), "tiny+")
-        self.assertEqual(appmeta.help_title(), "tiny+ 使用说明（v0.5）")
-        self.assertEqual(appmeta.help_title(), "%s 使用说明（v%s）" % ("tiny+", "0.5"))
+        self.assertEqual(appmeta.help_title(), "tiny+ 使用说明（v0.5.1）")
+        self.assertEqual(appmeta.help_title(), "%s 使用说明（v%s）" % ("tiny+", "0.5.1"))
 
 
 class TestManualContent(unittest.TestCase):
@@ -285,7 +285,7 @@ class TestHelpWindow(HelpWindowTestBase):
         self.assertIsNotNone(window)
         self.assertIsInstance(window, ui.HelpWindow)
         self.assertEqual(window.title(), appmeta.help_title())
-        self.assertEqual(window.title(), "tiny+ 使用说明（v0.5）")
+        self.assertEqual(window.title(), "tiny+ 使用说明（v0.5.1）")
         self.assertEqual(str(window.text["state"]), "disabled")
         self.assertEqual(window.close_button.cget("text"), "关闭")
         content = window.text.get("1.0", "end")
