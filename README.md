@@ -2,12 +2,10 @@
 
 面向网页点击场景的键鼠录制/回放小工具：单个 exe、旁边一个 `macro.ini`，动作流存成可编辑的 JSON，支持手工编辑步骤、倍速与循环，以及按区域颜色结构轮询的"等待区域"/"多条件等待"步骤。目标运行环境为 Win7 64 位内网机，仅用 Python 3.8 标准库与 `ctypes`，无第三方运行时依赖。
 
-## 当前状态
+## 下载
 
-- 方案：`docs/宏工具初步方案-v0.3.md`（v0.3.1；v0.2 的界面中文化/改名/导入导出/内置帮助变更见 `docs/specs/07-v0.2中文化改名与内置帮助.md`，v0.3 的界面美化、舒适度提升与 Esc 保底退出见 `docs/specs/08-v0.3-界面美化和舒适度提升.md`，v0.4 的修饰键点击、任务栏读秒与编辑交互升级见 `docs/specs/09-v0.4-修饰键点击与任务栏读秒及编辑交互升级.md`，v0.5 的编辑自动保存/落盘备份、多条件等待、动作流跳转、终止回放与返回桌面修复见 `docs/specs/10-v0.5-编辑自动保存与多条件等待及返回桌面修复.md`，v0.5.1 的注释置顶与步骤序号 JSON 格式见 `docs/specs/11-v0.5.1-注释置顶与步骤序号JSON格式.md`）。
-- 实现：v0.5.1（在 v0.5 基础上，步骤注释在 JSON 中排在最前面、编辑窗口标签改为“注释”；动作流 JSON 每个步骤单行显示并带 `<1>`、`<2>`… 前缀序号，便于直接编辑与搜索定位，旧版标准 JSON 仍可导入）。
-- 自动验收：`env/` Docker + Wine(win7) 兼容环境探针 9/9 通过，全量测试与录制端到端脚本通过，`dist\tiny+.exe` 可打包并在容器内启动（`tests/exe_smoke.sh`，含 F1 帮助窗口烟测）。
-- M0b 真机复核：**待进行**。需把 `env/probe/m0_probe.py`、`env/probe/hello_tk.py` 拷到目标 Win7 复核运行库、tkinter、真实网页等待区域、半透明框选、取色耗时、`Alt+Tab`、中文输入等，清单见方案 §11 与 `docs/验收总计划.md` §4。
+- 最新版本（v0.5.1）：[tiny+.exe](https://github.com/qefklj/tiny-/releases/download/v0.5.1/tiny%2B.exe)
+- 单个 exe 直接运行，无需安装；运行要求与真机注意事项见 `AGENTS.md`。
 
 ## v0.5.1 变更
 
@@ -119,17 +117,3 @@ docker run --rm -e LANG=C.UTF-8 -v "E:\work\tiny+:/work" -w /work macro-win7-env
 - 多条件等待（`wait_conditions`）包含 `conditions` 列表（最多 20 项，每项含 `region/baseline/mode/tolerance/min_match_ratio/stable_hits`），所有条件同时满足（AND）才放行；全局字段 `poll_ms`、`timeout_ms`、`on_timeout`、`on_match`（`continue` 继续本工作流 / `call_flow` 调用其他动作流）与 `target_flow`（目标动作流路径，相对路径相对当前动作流所在目录解析）。调用其他动作流支持多层嵌套、反复跳转与相互调用，直到正常结束或被终止。`stop_playback`（终止回放）执行后立即结束整个回放（含无限循环与所有跳转层），结果状态为 `stopped`（步骤结果 `STOPPED`/“已终止”）。
 - 程序配置 `macro.ini` 与 exe（或源码入口）同目录，目录不可写时改用 `%APPDATA%\macro\`；既有键名保持 `[hotkeys] record/play/wait_at_cursor`、`[record] mouse_path/condition_size`、`[ui] last_file`。v0.3 新增 `[ui] theme`（`light` / `dark`）、`[ui] font_scale`（`1.0` / `1.25` / `1.5`）、`[ui] always_on_top`（`0` / `1`）、`[ui] window_geometry`（记忆的主窗口位置大小）、`[playback] countdown_ms`（回放前倒计时毫秒，0–10000，默认 3000）与 `[safety] esc_stop`（`0` 关闭 Esc 保底退出）、`[safety] esc_double_ms`（连按窗口毫秒，500–5000，默认 2000）。旧 ini 缺新键时自动取默认值。运行日志 `macro.log` 同目录，每步一行（时间、步骤序号、中文步骤名、耗时=… 毫秒、中文结果，等待区域另附说明），`info` 行以“信息”开头；超过 1 MB 轮转为 `macro.log.1`。
 - 具体操作与编辑窗口用法见《docs/宏工具使用说明书-草稿.md》（同样内置在程序的“帮助”/F1 中）；设计依据与边界见《docs/宏工具初步方案-v0.3.md》。
-
-## 打包与真机注意
-
-- 产物：`dist\tiny+.exe`（PyInstaller 5.13.2，`--onefile --noconsole --noupx --name "tiny+"`，并通过 `--add-data "<build>\manual.md;."` 内置使用说明书，约 8–15 MB）；打包前会先把《docs/宏工具使用说明书-草稿.md》（兼容根目录旧位置）复制为 `build\manual.md`，并清理旧的 `dist\macro.exe`。
-- 构建：
-  - 本机：`pwsh env\env.ps1 build-exe` 或 `pwsh build.ps1 -UseDocker`（Docker + Wine 环境）。
-  - 联网 Windows 构建机：`pwsh build.ps1`（需 64 位 Python 3.8.6；脚本复制说明书到 `build\manual.md`、创建 `venv` 并从阿里云 PyPI 镜像安装 `pyinstaller==5.13.2` 后打包；目标程序需管理员权限时加 `-UacAdmin`）。两种用法的前置条件见 `build.ps1` 顶部注释。
-- 真机注意：
-  - Win7 需 SP1 与通用 C 运行库更新 KB2999226，缺失时启动会报缺少 `api-ms-win-crt-*.dll`。
-  - 录制/回放期间保持桌面前台可见；锁屏、远程桌面断开或窗口最小化时无法取色，等待区域会一直超时。
-  - 目标程序以管理员身份运行时，tiny+ 也需以管理员身份运行，否则点击和按键会被系统忽略。
-  - 内网安全软件可能拦截全局钩子与模拟输入，PyInstaller 产物也可能被误报；被拦截时加白名单，或按方案 §8.2 改用 `--onedir` / `zipapp` 备选。
-  - 单文件每次启动会解压到临时目录，杀软多的环境冷启动较慢。
-  - 动作流 JSON 中的键盘输入为明文，含密码的文件请妥善保管。
